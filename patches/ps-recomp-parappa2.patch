@@ -1,0 +1,231 @@
+diff --git a/ps2/bus.odin b/ps2/bus.odin
+index ccb1570..ff92492 100644
+--- a/ps2/bus.odin
++++ b/ps2/bus.odin
+@@ -25,12 +25,16 @@ hw_read :: proc(addr: u32, size: int) -> u64 {
+ 			if o & 8 != 0 {return 0}
+ 			v := ipu.ipu_read(o) >> ((u64(o) & 7) * 8)
+ 			return size == 8 ? v : v & ((u64(1) << (u64(size) * 8)) - 1)
++		case 0x3c00 ..= 0x3cdc, 0x9000 ..= 0x908c: // VIF1 regs, DMA ch1 (VIF1) regs
++			dma.vif1_flush()
+ 		case 0xb000, 0xb020, 0xb400, 0xb420: // fromIPU/toIPU CHCR, QWC
+ 			ipu.ipu_pump()
+ 		case 0xe010:
++			dma.vif1_flush()
+ 			ipu.ipu_pump()
+ 			return u64(mem.dmac_stat)
+ 		case 0x3020: // GIF_STAT
++			dma.vif1_flush()
+ 			v := u64(gif.gif_stat(u32(cpu.reg(&cpu.state.r, 31).d[0]))) >> ((u64(o) & 3) * 8)
+ 			return size == 8 ? v : v & ((u64(1) << (u64(size) * 8)) - 1)
+ 		case 0xf000: return u64(mem.intc_stat)
+@@ -84,6 +88,7 @@ hw_write :: proc(addr: u32, v: u64, size: int) {
+ 		case 0x3020: // GIF_STAT is read-only
+ 			return
+ 		case 0x3810, 0x3c10: // VIF0/VIF1 FBRST
++			if o &~ 3 == 0x3c10 {dma.vif1_flush()}
+ 			vu.vif_fbrst(int(o >> 10) & 1, w)
+ 			return
+ 		case 0xf180: // SIO TX: kernel debug output
+@@ -93,6 +98,10 @@ hw_write :: proc(addr: u32, v: u64, size: int) {
+ 			iop.sif_reg_write(o, w)
+ 			return
+ 		}
++		// Flush any deferred VIF1 transfer before touching D1_* or D_CTRL/D_STADR.
++		if (o &~ 3 >= 0x9000 && o &~ 3 <= 0x908c) || o &~ 3 == 0xe000 || o &~ 3 == 0xe020 {
++			dma.vif1_flush()
++		}
+ 		// The channel whose CHCR word this write touches, if any, and that
+ 		// word before the write.
+ 		chcr := -1
+@@ -111,6 +120,7 @@ hw_write :: proc(addr: u32, v: u64, size: int) {
+ 		case 8: (^u64)(&mem.hwregs[o])^ = v
+ 		}
+ 		if o &~ 3 == 0x3010 {gif.gif_mask_changed()} // GIF_MODE.M3R
++		if o &~ 3 == 0xe020 || o &~ 3 == 0xe000 {dma.stall_resume()} // D_STADR / D_CTRL.STD
+ 		if chcr >= 0 {
+ 			p := (^u32)(&mem.hwregs[mem.DMA_BASE[chcr]])
+ 			if old & 0x100 != 0 {
+@@ -172,9 +182,17 @@ dma_start :: proc(ch: u32) {
+ 		return
+ 	}
+ 	switch ch {
+-	case mem.DMA_VIF0, mem.DMA_VIF1:
++	case mem.DMA_VIF0:
+ 		dma.dma_vif(ch) // finishes when the walk ends, not at a VIF stall
+ 		return
++	case mem.DMA_VIF1:
++		chcr := mem.dma_reg(ch, 0x00)^
++		if chcr & 1 != 0 && (mem.hw_reg(dma.D_CTRL)^ >> 6) & 3 != 1 {
++			dma.dma_vif1_defer()
++			return
++		}
++		dma.dma_vif(ch)
++		return
+ 	case mem.DMA_GIF:
+ 		dma.dma_gif()
+ 		if gif.gif_dma_hold() {return} // STR stays set while PATH3 data waits in the GIF
+@@ -193,7 +211,9 @@ fifo_write :: proc(a: u32, v: u128) {
+ 	b := ([^]u8)(&v)[:16]
+ 	switch (a >> 12) & 0xf {
+ 	case 4: vu.vif_feed(&vu.vifs[0], b)
+-	case 5: vu.vif_feed(&vu.vifs[1], b)
++	case 5:
++		dma.vif1_flush()
++		vu.vif_feed(&vu.vifs[1], b)
+ 	case 6: gif.gif_feed(2, b)
+ 	case 7: ipu.ipu_fifo_write(v)
+ 	}
+diff --git a/ps2/dma/dma.odin b/ps2/dma/dma.odin
+index f986eea..2452acf 100644
+--- a/ps2/dma/dma.odin
++++ b/ps2/dma/dma.odin
+@@ -155,6 +155,7 @@ D_CTRL :: 0xe000
+ D_STADR :: 0xe020
+ D_RBSR :: 0xe040
+ D_RBOR :: 0xe050
++D_STAT_SIS :: 1 << 13
+ D_STAT_MEIS :: 1 << 14
+ 
+ // Drain state, saved by snapshots: the chain's last tag has been read (only
+@@ -361,7 +362,10 @@ spr0_chain :: proc(chcr, madr, sadr: ^u32) #no_bounds_check {
+ 		madr^ = tag[1] & 0xfffffff0
+ 		n := tag[0] & 0xffff
+ 		spr0_copy(madr, sadr, n, n, 0)
+-		if id == 0 && (mem.hw_reg(D_CTRL)^ >> 4) & 3 == 1 {mem.hw_reg(D_STADR)^ = madr^}
++		if id == 0 && (mem.hw_reg(D_CTRL)^ >> 4) & 3 == 1 {
++			mem.hw_reg(D_STADR)^ = madr^
++			stall_resume()
++		}
+ 		if spr0_tag_stops(chcr^) {return}
+ 	}
+ 	fmt.eprintln("dma: fromSPR destination chain ran past the scratchpad without an end tag")
+@@ -506,6 +510,22 @@ vif_last: [2]bool
+ // leaves the walk to go on by itself.
+ @(private)
+ vif_walking: [2]bool
++// A non-MFIFO, non-stall-drain to-VIF1 transfer deferred until the EE syncs
++// on VIF1/DMA/GIF/GS, so an immediately kicked GIF PATH3 packet runs before
++// PATH1 finishes (matching real PS2 timing where PATH1 takes longer than PATH3).
++@(private)
++vif1_deferred: bool
++
++dma_vif1_defer :: proc() {
++	vif1_deferred = true
++}
++
++vif1_flush :: proc() {
++	if !vif1_deferred {return}
++	vif1_deferred = false
++	if mem.dma_reg(mem.DMA_VIF1, 0x00)^ & 0x100 == 0 {return}
++	dma_vif(mem.DMA_VIF1)
++}
+ 
+ // Walk ch from its registers until the VIF stalls (false: STR stays set)
+ // or the transfer ends (true).
+@@ -524,6 +544,15 @@ vif_walk :: proc(ch: u32) -> bool {
+ 		if vu.vif_busy(v) {return false}
+ 		if qwc^ & 0xffff != 0 {
+ 			n := qwc^ & 0xffff
++			// DMAC stall control (D_CTRL.STD == 1 -> VIF1 drain on refs ID 4):
++			// stall with STR set when the refs transfer reaches past D_STADR.
++			if ch == mem.DMA_VIF1 && (mem.hw_reg(D_CTRL)^ >> 6) & 3 == 1 && (chcr^ >> 28) & 7 == 4 {
++				stadr := mem.hw_reg(D_STADR)^ & 0x1ffffff0
++				if mem.dma_addr(madr^) + n * 16 > stadr {
++					mem.dmac_stat |= D_STAT_SIS
++					return false
++				}
++			}
+ 			vif_send(v, madr, qwc, madr^, madr^, n * 16)
+ 			continue
+ 		}
+@@ -578,6 +607,14 @@ vif_dma :: proc(id: int, reset: bool) {
+ 	if vif_walk(ch) {mem.dma_finish(ch)}
+ }
+ 
++// Resume a VIF1 channel stalled on DMAC stall control (D_STADR / D_CTRL.STD).
++stall_resume :: proc() {
++	ch := u32(mem.DMA_VIF1)
++	chcr := mem.dma_reg(ch, 0x00)^
++	if chcr & 0x100 == 0 || mfifo_owns(ch) || chcr & 1 == 0 || vif_walking[ch] {return}
++	if vif_walk(ch) {mem.dma_finish(ch)}
++}
++
+ dma_gif :: proc() {
+ 	clear(&dma_buf)
+ 	dma_gather(mem.DMA_GIF, &dma_buf)
+@@ -588,6 +625,7 @@ dma_gif :: proc() {
+ dma_snap :: proc() {
+ 	core.snap_add(&dma_buf)
+ 	core.snap_add(&vif_last)
++	core.snap_add(&vif1_deferred)
+ 	core.snap_add(&mfifo_last)
+ 	core.snap_add(&mfifo_stalled)
+ }
+diff --git a/ps2/gs/draw.odin b/ps2/gs/draw.odin
+index c8ef785..f899f05 100644
+--- a/ps2/gs/draw.odin
++++ b/ps2/gs/draw.odin
+@@ -268,7 +268,7 @@ decode_ctx :: proc(prim: u64) -> (c: Ctx) #no_bounds_check {
+ 			h        = 1 << min(u32(t0 >> 30) & 0xf, 10),
+ 			tcc      = t0 & (1 << 34) != 0,
+ 			tfx      = u32(t0 >> 35) & 3,
+-			cpsm     = u32(t0 >> 51) & 0xf,
++			cpsm     = (u32(t0 >> 51) & 0xf) == PSMCT24 ? PSMCT32 : (u32(t0 >> 51) & 0xf),
+ 			csa      = u32(t0 >> 56) & 0x1f,
+ 			bilinear = t1 & (1 << 5) != 0,
+ 			wms      = u32(cl) & 3,
+diff --git a/ps2/gs/mem.odin b/ps2/gs/mem.odin
+index 869960c..bfb458a 100644
+--- a/ps2/gs/mem.odin
++++ b/ps2/gs/mem.odin
+@@ -852,6 +852,7 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
+ 	}
+ 	psm := u32(tex0 >> 20) & 0x3f
+ 	cpsm := u32(tex0 >> 51) & 0xf
++	if cpsm == PSMCT24 {cpsm = PSMCT32} // GS hardware treats undocumented CPSM=PSMCT24 as PSMCT32
+ 	csm2 := tex0 & (1 << 55) != 0
+ 	csa := u32(tex0 >> 56) & 0x1f
+ 	n: u32 = (psm == PSMT8 || psm == PSMT8H) ? 256 : 16
+diff --git a/ps2/iop/cdvdman.odin b/ps2/iop/cdvdman.odin
+index ec0ae91..884bd78 100644
+--- a/ps2/iop/cdvdman.odin
++++ b/ps2/iop/cdvdman.odin
+@@ -150,6 +150,37 @@ cdvdman_fn :: proc(fno: u32) -> (v0: u32, ok: bool) {
+ 		return old, true
+ 	case 44: // sceCdGetReadPos: the bytes the read in flight has put in its buffer, 0 with none. Reads are done in their call here, so 0
+ 		return 0, true
++	case 56: // sceCdStInit(bufmax, bankmax, iop_buf): 1
++		iop_cd.st_on, iop_cd.st_bufmax = false, a0
++		return 1, true
++	case 57: // sceCdStRead(sectors, iop_buf, mode, err *): sectors read
++		if a3 != 0 {iop_u32(a3)^ = 0}
++		if !iop_cd.st_on {return 0, true}
++		n := min(a0, IOP_RAM_SIZE / DISC_SECTOR)
++		sector: [DISC_SECTOR]u8
++		for k in 0 ..< n {
++			disc_sectors(iop_cd.st_lsn + k, sector[:])
++			copy(iop_ram_at(a1 + k * DISC_SECTOR, DISC_SECTOR), sector[:])
++		}
++		if core.gamedata.on {
++			gd_sector_load(.Iop, iop_cd.st_lsn, a1, iop_view(a1 & (IOP_RAM_SIZE - 1), n * DISC_SECTOR))
++		}
++		iop_cd.st_lsn += n
++		return n, true
++	case 58, 77: // sceCdStSeek(lsn), sceCdStSeekF(lsn): 1
++		iop_cd.st_lsn = a0
++		return 1, true
++	case 59: // sceCdStStart(lsn, mode): 1
++		cd_spin()
++		iop_cd.st_on, iop_cd.st_lsn = true, a0
++		return 1, true
++	case 60: // sceCdStStat(): sectors buffered
++		return iop_cd.st_bufmax if iop_cd.st_on else 0, true
++	case 61: // sceCdStStop(): 1
++		iop_cd.st_on = false
++		return 1, true
++	case 67, 68: // sceCdStPause(), sceCdStResume(): 1
++		return 1, true
+ 	case 75: // sceCdMmode(media): 1. The media only gates disk type checks, none made here
+ 		return 1, true
+ 	case 78: // sceCdPOffCallback(func, addr): the previous func

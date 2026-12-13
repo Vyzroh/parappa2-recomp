@@ -1,0 +1,5 @@
+key	value
+backend	r5900
+out	port/src/rec
+runtime	ps:ps2
+cycles_per_insn	1
