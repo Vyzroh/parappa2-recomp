@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="PaRappa the Rapper 2 Recompiled" width="480">
+</p>
+
 # PaRappa the Rapper 2 Recompiled (`SCUS-97167`)
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
