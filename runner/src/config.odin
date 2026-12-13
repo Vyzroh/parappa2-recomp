@@ -198,7 +198,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	}
 
 	// Ensure user data directories live strictly under {data}.
-	for sub in ([]string{"Cards", "Logs", "Mods", "Cache"}) {
+	for sub in ([]string{"Cards", "Logs", "Mods", "Cache", "Screenshots"}) {
 		p, _ := filepath.join({cfg.data_dir, sub}, context.temp_allocator)
 		if merr := os.make_directory_all(p); merr != nil && !(merr == .Exist && os.is_dir(p)) {
 			fmt.eprintln("parappa2: cannot create directory", p, merr)
@@ -210,6 +210,10 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 }
 
 apply_runtime_settings :: proc(cfg: Runner_Config) {
+	// Keep ps-recomp auxiliary state and screenshots inside {data}, never inside {install}.
+	set_env_if_unset("PS_DATA", cfg.data_dir)
+	shots_dir, _ := filepath.join({cfg.data_dir, "Screenshots"}, context.temp_allocator)
+	set_env_if_unset("PS_SCREENSHOT_DIR", shots_dir)
 	if core.env("COMPAT") == "1" {
 		return
 	}
@@ -238,7 +242,4 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 	if strings.equal_fold(cfg.muted, "true") || cfg.muted == "1" {
 		set_env_if_unset("PS_MUTE", "1")
 	}
-
-	// Keep ps-recomp auxiliary state inside {data}, never inside {install}.
-	set_env_if_unset("PS_DATA", cfg.data_dir)
 }

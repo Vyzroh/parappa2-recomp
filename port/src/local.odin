@@ -106,6 +106,10 @@ local_read :: proc() -> (l: Local) {
 }
 
 settings_apply_port :: proc(l: Local) {
+	if _, set := os.lookup_env("PS_SCREENSHOT_DIR", context.temp_allocator); !set {
+		shots_dir, _ := filepath.join({l.root, "screenshots"}, context.temp_allocator)
+		_ = os.set_env("PS_SCREENSHOT_DIR", shots_dir)
+	}
 	if core.env("COMPAT") != "1" && !core.settings_apply(l.root) {
 		os.exit(1)
 	}

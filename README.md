@@ -82,6 +82,8 @@ Memory card saves are stored locally in `.local/cards/`.
 | `Q` / `W` | L1 / R1 |
 | `1` / `2` | L2 / R2 |
 | `Enter` / `Right Shift` | Start / Select |
+| `F9` | Save PNG screenshot (`screenshots/` or `{data}/Screenshots`) |
+| `F11` / `Alt+Enter` | Toggle borderless fullscreen |
 
 ## Verification
 

@@ -39,6 +39,7 @@ port/*.pdb
 local.tsv
 shot_*.ppm
 *.wav
+screenshots/
 
 # Python / OS / IDE
 __pycache__/

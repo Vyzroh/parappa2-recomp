@@ -83,7 +83,7 @@ already_prepared :: proc(data_dir: string) -> bool {
 }
 
 ensure_user_layout :: proc(data_dir: string) {
-	for sub in ([]string{"Cards", "Logs", "Mods", "Cache"}) {
+	for sub in ([]string{"Cards", "Logs", "Mods", "Cache", "Screenshots"}) {
 		p, _ := filepath.join({data_dir, sub}, context.temp_allocator)
 		ensure_dir(p)
 	}

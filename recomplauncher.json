@@ -153,11 +153,20 @@
     "mods": [
       { "path": "{data}/Mods" }
     ],
+    "screenshots": [
+      { "path": "{data}/Screenshots" }
+    ],
     "cache": [
       { "path": "{data}/Cache" }
     ]
   },
   "actions": [
+    {
+      "id": "screenshots",
+      "label": "Open Screenshots Folder",
+      "help": "Open screenshots captured in-game with F9.",
+      "open": "screenshots"
+    },
     {
       "id": "mods",
       "label": "Open Mods Folder",
