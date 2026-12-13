@@ -14,6 +14,26 @@ index 125603e..b8b8b1a 100644
  
  // Largest playback rate correction that keeps the queue at its target: 0.5%,
  // about 9 cents of pitch.
+diff --git a/core/settings.odin b/core/settings.odin
+index eccb99b..eccc363 100644
+--- a/core/settings.odin
++++ b/core/settings.odin
+@@ -22,6 +22,7 @@ Setting :: enum {
+ 	Irx, // PS2: 0 to HLE the IOP modules instead of running them
+ 	Native, // 0 runs the game interpreted
+ 	Covers, // launcher: 0 stops downloading cover art
++	Volume, // PS2: 0..100 master audio volume percentage
+ }
+ 
+ SETTING_NAMES :: [Setting]string {
+@@ -31,6 +32,7 @@ SETTING_NAMES :: [Setting]string {
+ 	.Irx    = "IRX",
+ 	.Native = "NATIVE",
+ 	.Covers = "COVERS",
++	.Volume = "VOLUME",
+ }
+ 
+ // The longest value a row keeps, in bytes; a longer row is skipped.
 diff --git a/ps2/bus.odin b/ps2/bus.odin
 index ccb1570..ff92492 100644
 --- a/ps2/bus.odin
@@ -12997,10 +13017,22 @@ zGyMqJI+ByIe*z|M{<6lOp^JC4)?qSo)<N4OE-~XP*Z#yak1vs%^Y{uZ^U$94`VQGX
 kU9Ws*+QuC8PtNtJeK|+<4)(5Nv7N-<l>LTh-Bq~$A1IE6aR2}S
 
 diff --git a/ps2/host/audio.odin b/ps2/host/audio.odin
-index a48a70e..34b74a5 100644
+index a48a70e..e056e5b 100644
 --- a/ps2/host/audio.odin
 +++ b/ps2/host/audio.odin
-@@ -12,9 +12,10 @@ import iop "../iop"
+@@ -5,16 +5,29 @@
+ // never exits cleanly.
+ package ps2_host
+ 
++import "core:strconv"
++import "core:strings"
+ import "ps:core"
+ import cpu "../cpu"
+ import iop "../iop"
+ 
++@(private)
++audio_volume: i32 = 100
++
  @(private)
  audio_init :: proc(headless: bool) {
  	wav, _ := core.env_lookup("WAV")
@@ -13008,12 +13040,32 @@ index a48a70e..34b74a5 100644
 -	core.audio_init(iop.MIX_RATE, wav, !headless)
 -	if !headless {core.audio_apply(core.AUDIO_LATENCY_MS)}
 +	muted := core.env("MUTE") == "1"
++	audio_volume = 100
++	if vol_env, ok := core.env_lookup("VOLUME"); ok {
++		vol_str := strings.trim_suffix(strings.trim_space(vol_env), "%")
++		if v, vok := strconv.parse_f64(vol_str); vok {
++			audio_volume = i32(clamp(int(v + 0.5), 0, 100))
++		}
++	}
 +	// Headless or muted runs skip opening the playback device while keeping SPU2 timing intact.
 +	core.audio_init(iop.MIX_RATE, wav, !headless && !muted)
 +	if !headless && !muted {core.audio_apply(core.AUDIO_LATENCY_MS)}
  }
  
  // Mix exactly vblank v (from 1): the game polls voice positions, so how far
+@@ -38,5 +51,11 @@ mix_frame :: proc(out: []i16) {
+ 	acc := make([]i32, len(out), context.temp_allocator)
+ 	iop.fmod_mix(acc)
+ 	iop.spu_mix(acc) // CRI ADX streams play through an SPU2 core
+-	for x, i in acc {out[i] = i16(clamp(x, -32768, 32767))}
++	for x, i in acc {
++		s := clamp(x, -32768, 32767)
++		if audio_volume < 100 {
++			s = (s * audio_volume) / 100
++		}
++		out[i] = i16(s)
++	}
+ }
 diff --git a/ps2/host/platform.odin b/ps2/host/platform.odin
 index 8d77fee..b456993 100644
 --- a/ps2/host/platform.odin

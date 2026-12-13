@@ -63,7 +63,8 @@
         "Video/backend": "Vulkan",
         "Video/upscaler": "linear",
         "Video/fullscreen": "false",
-        "Audio/muted": "false"
+        "Audio/muted": "false",
+        "Audio/volume": "100"
       }
     }
   ],
@@ -137,6 +138,22 @@
         { "label": "Enabled", "args": [] },
         { "label": "Muted", "args": ["--mute"] }
       ]
+    },
+    {
+      "id": "volume",
+      "group": "Audio",
+      "label": "Master Volume",
+      "help": "Adjust master audio volume (0 to 100%).",
+      "slider": {
+        "key": "Audio/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "format": "%d"
+      },
+      "defaults": {
+        "Audio/volume": "100"
+      }
     }
   ],
   "looks": {

@@ -20,6 +20,7 @@ Runner_Config :: struct {
 	upscaler:   string, // "linear" or "fsr1"
 	fullscreen: string, // "true" or "false"
 	muted:      string, // "true" or "false"
+	volume:     string, // "0".."100"
 }
 
 @(private = "file")
@@ -75,6 +76,8 @@ load_ini :: proc(path: string, cfg: ^Runner_Config) {
 			cfg.fullscreen = strings.clone(val)
 		case "Audio/muted":
 			cfg.muted = strings.clone(val)
+		case "Audio/volume":
+			cfg.volume = strings.clone(val)
 		}
 	}
 }
@@ -100,7 +103,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	}
 
 	// Track explicit CLI overrides so they beat config.ini.
-	cli_scale, cli_backend, cli_upscaler, cli_fullscreen, cli_muted: string
+	cli_scale, cli_backend, cli_upscaler, cli_fullscreen, cli_muted, cli_volume: string
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -144,6 +147,10 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 			cli_muted = "true"
 		case a == "--no-mute":
 			cli_muted = "false"
+		case a == "--volume":
+			if i + 1 < len(args) {i += 1; cli_volume = args[i]}
+		case strings.has_prefix(a, "--volume="):
+			cli_volume = a[len("--volume="):]
 		case !strings.has_prefix(a, "-") && cfg.disc == "":
 			if file_exists(a) {cfg.disc = a}
 		}
@@ -166,6 +173,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	if cli_upscaler != "" {cfg.upscaler = cli_upscaler}
 	if cli_fullscreen != "" {cfg.fullscreen = cli_fullscreen}
 	if cli_muted != "" {cfg.muted = cli_muted}
+	if cli_volume != "" {cfg.volume = cli_volume}
 
 	// Disc fallback order: CLI -> PS_DISC -> auto-discover in exe/root dirs.
 	if cfg.disc == "" {
@@ -241,5 +249,13 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 
 	if strings.equal_fold(cfg.muted, "true") || cfg.muted == "1" {
 		set_env_if_unset("PS_MUTE", "1")
+	}
+
+	if cfg.volume != "" {
+		vol_str := strings.trim_suffix(strings.trim_space(cfg.volume), "%")
+		if v, ok := strconv.parse_f64(vol_str); ok {
+			vol := clamp(int(v + 0.5), 0, 100)
+			set_env_if_unset("PS_VOLUME", fmt.tprintf("%d", vol))
+		}
 	}
 }
