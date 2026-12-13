@@ -29,7 +29,7 @@ jobs:
             os: ubuntu-24.04
             odin_asset: odin-linux-amd64-dev-2026-12.tar.gz
           - name: macOS-arm64
-            os: macos-14
+            os: macos-15
             odin_asset: odin-macos-arm64-dev-2026-12.tar.gz
 
     steps:
@@ -67,7 +67,7 @@ jobs:
           URL="https://github.com/odin-lang/Odin/releases/download/dev-2026-12/${{ matrix.odin_asset }}"
           curl -fsSL "$URL" -o ".tools/odin/${{ matrix.odin_asset }}"
           if [[ "${{ matrix.odin_asset }}" == *.zip ]]; then
-            unzip -q ".tools/odin/${{ matrix.odin_asset }}" -d .tools/odin
+            python -m zipfile -e ".tools/odin/${{ matrix.odin_asset }}" .tools/odin
           else
             tar -xzf ".tools/odin/${{ matrix.odin_asset }}" -C .tools/odin
           fi
@@ -88,7 +88,7 @@ jobs:
         shell: bash
         env:
           PORT_VERSION: ${{ steps.ver.outputs.version }}
-        run: ./setup.sh launcher
+        run: bash setup.sh launcher
 
       - name: Package & audit clean RecompLauncher release archive
         run: python tools/package_release.py --version "${{ steps.ver.outputs.version }}"

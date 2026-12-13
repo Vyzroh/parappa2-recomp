@@ -57,11 +57,12 @@ def main() -> int:
             print("error: Visual Studio vcvars64.bat not found", file=sys.stderr)
             return 1
         # Use a temporary batch file in build/rl_ach to avoid cmd.exe quoting quirks.
+        gen = "Ninja" if shutil.which("ninja") else "NMake Makefiles"
         bat = BUILD_DIR / "_build.bat"
         bat.write_text(
             f'@echo off\r\n'
             f'call "{vcvars}" >nul || exit /b 1\r\n'
-            f'cmake -S "{SRC_DIR}" -B "{BUILD_DIR}" -G Ninja '
+            f'cmake -S "{SRC_DIR}" -B "{BUILD_DIR}" -G "{gen}" '
             f'-DCMAKE_BUILD_TYPE=Release '
             f'-DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded '
             f'-DRL_ACH_TESTS=OFF -DRL_ACH_SAMPLES=OFF -DRL_ACH_RETROACHIEVEMENTS=OFF || exit /b 1\r\n'
