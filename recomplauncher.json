@@ -1,0 +1,203 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "PaRappa the Rapper 2 Recompiled",
+  "repo": "Vyzroh/parappa2-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "PaRappa the Rapper 2 (USA) PS2 disc image (.iso, .bin/.cue) (SCUS-97167)",
+      "help": "Provide your legally dumped USA (En,Ja) PlayStation 2 copy of PaRappa the Rapper 2 (SCUS-97167). The disc stays in place and is not duplicated.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": ["iso", "bin", "cue"]
+        }
+      ],
+      "check": {
+        "ids": ["SCUS-97167"]
+      },
+      "dumps": [
+        {
+          "name": "USA (En,Ja)",
+          "size": 4522868736,
+          "crc32": "147e9159"
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": ["PaRappa2Prepare.exe", "PaRappa2Prepare"],
+    "args": ["--data", "{data}", "--game={input:game}"],
+    "label": "Recompiling PaRappa the Rapper 2",
+    "done": [
+      "{data}/Recomp/native.bin",
+      "{data}/Recomp/build.txt"
+    ],
+    "keeps_copy": false
+  },
+  "start": {
+    "program": ["PaRappa2Runner.exe", "PaRappa2Runner"],
+    "args": [
+      "--disc",
+      "{input:game}",
+      "--user-dir",
+      "{data}"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/config.ini"
+        }
+      ],
+      "ensure": {
+        "Video/backend": "Vulkan"
+      },
+      "new": {
+        "Video/scale": "3",
+        "Video/backend": "Vulkan",
+        "Video/upscaler": "linear",
+        "Video/fullscreen": "false",
+        "Audio/muted": "false"
+      }
+    }
+  ],
+  "groups": [
+    { "id": "Display" },
+    { "id": "Audio" }
+  ],
+  "settings": [
+    {
+      "id": "scale",
+      "group": "Display",
+      "label": "Internal Resolution",
+      "help": "Internal PS2 Graphics Synthesizer rendering scale (Vulkan).",
+      "choices": [
+        { "label": "1x Native (640x448)", "set": { "Video/scale": "1" } },
+        { "label": "2x (1280x896)", "set": { "Video/scale": "2" } },
+        { "label": "3x (1920x1344)", "set": { "Video/scale": "3" } },
+        { "label": "4x (2560x1792)", "set": { "Video/scale": "4" } },
+        { "label": "6x (3840x2688)", "set": { "Video/scale": "6" } }
+      ],
+      "defaults": {
+        "Video/scale": "3"
+      }
+    },
+    {
+      "id": "backend",
+      "group": "Display",
+      "label": "Graphics Backend",
+      "help": "Vulkan is recommended for full-speed upscaled rendering. Software uses the accurate CPU GS renderer.",
+      "choices": [
+        { "label": "Vulkan", "set": { "Video/backend": "Vulkan" } },
+        { "label": "Software", "set": { "Video/backend": "Software" } }
+      ],
+      "defaults": {
+        "Video/backend": "Vulkan"
+      }
+    },
+    {
+      "id": "upscaler",
+      "group": "Display",
+      "label": "Upscaler (Vulkan)",
+      "help": "Choose linear filtering or AMD FidelityFX Super Resolution 1 (EASU + RCAS).",
+      "choices": [
+        { "label": "Linear", "set": { "Video/upscaler": "linear" } },
+        { "label": "AMD FSR 1", "set": { "Video/upscaler": "fsr1" } }
+      ],
+      "defaults": {
+        "Video/upscaler": "linear"
+      }
+    },
+    {
+      "id": "window",
+      "group": "Display",
+      "label": "Display Mode",
+      "help": "Start in a resizable window or borderless fullscreen (press F11 or Alt+Enter anytime to toggle).",
+      "choices": [
+        { "label": "Windowed", "set": { "Video/fullscreen": "false" } },
+        { "label": "Fullscreen", "set": { "Video/fullscreen": "true" } }
+      ],
+      "defaults": {
+        "Video/fullscreen": "false"
+      }
+    },
+    {
+      "id": "audio",
+      "group": "Audio",
+      "label": "Audio Output",
+      "help": "Enable or mute 48 kHz stereo SPU2 audio output.",
+      "in": "args",
+      "choices": [
+        { "label": "Enabled", "args": [] },
+        { "label": "Muted", "args": ["--mute"] }
+      ]
+    }
+  ],
+  "looks": {
+    "graphics_key": "Video/backend",
+    "in": "main"
+  },
+  "saves": [
+    "{data}/Cards"
+  ],
+  "folders": {
+    "logs": [
+      { "path": "{data}/Logs" }
+    ],
+    "mods": [
+      { "path": "{data}/Mods" }
+    ],
+    "cache": [
+      { "path": "{data}/Cache" }
+    ]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "help": "Open the local mods directory.",
+      "open": "mods"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "help": "Runtime logs for troubleshooting.",
+      "open": "logs"
+    },
+    {
+      "id": "clear_cache",
+      "label": "Clear Cache",
+      "help": "Deletes cached files inside the data folder.",
+      "clear": "cache"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "vulkan": "1.1"
+      }
+    },
+    "linux": {
+      "graphics": {
+        "vulkan": "1.1"
+      }
+    },
+    "macos": {
+      "version": "13",
+      "graphics": {
+        "metal": "2"
+      }
+    }
+  },
+  "exit_codes": {
+    "1": "PaRappa the Rapper 2 could not start. Check the Logs folder.",
+    "2": "Could not find your PaRappa the Rapper 2 disc image or recompiled files. Run Easy Setup again."
+  }
+}

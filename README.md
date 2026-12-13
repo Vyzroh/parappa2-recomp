@@ -1,9 +1,20 @@
 # PaRappa the Rapper 2 Recompiled (`SCUS-97167`)
 
-A native Windows x86-64 static recompilation PC port of ***PaRappa the Rapper 2 (USA) (En,Ja)*** (`SCUS_971.67`), built on [`ps-recomp`](https://github.com/plaught-armor/ps-recomp) (Odin + Vulkan + SDL2).
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+A native PC static recompilation port of ***PaRappa the Rapper 2 (USA) (En,Ja)*** (`SCUS_971.67`), built on [`ps-recomp`](https://github.com/plaught-armor/ps-recomp) (Odin + Vulkan + SDL2).
 
 > **Legal / No Game Files Notice**
-> This repository contains **zero Sony / NanaOn-Sha game files, disc images, executables, assets, or generated game code**. You must supply your own legally dumped copy of *PaRappa the Rapper 2* (USA, `SCUS-97167`, `.iso`). All static recompilation happens locally on your machine.
+> This repository and its release archives contain **zero Sony / NanaOn-Sha game files, disc images, executables, assets, or generated game code**. You must supply your own legally dumped copy of *PaRappa the Rapper 2* (USA, `SCUS-97167`, `.iso` / `.bin`+`.cue`). All static recompilation happens locally on your machine.
+
+## RecompLauncher Integration
+
+This project ships a full [**RecompLauncher**](https://recomplauncher.com) integration (`recomplauncher.json`):
+
+- **Windowless Easy Setup (`PaRappa2Prepare`):** Validates your `SCUS-97167` disc image and statically recompiles all 2,766 EE functions + VU1 microcode locally into `{data}/Recomp/native.bin` in under a second — **no external compiler required** and **no 4.3 GB ISO duplication**.
+- **In-Launcher & Big Picture Settings:** Configure Internal Resolution (`1×`–`6×`), Graphics Backend (`Vulkan` / `Software`), Upscaler (`Linear` / `AMD FSR 1`), Display Mode (`Windowed` / `Fullscreen`, or press `F11` / `Alt+Enter` anytime), and Audio Output (`Enabled` / `Muted`) directly inside RecompLauncher.
+- **Recomp Achievements:** Integrates the [RecompAchievements](https://github.com/elripalda/RecompAchievements) SDK (`ps2` EE RAM reader, 60 Hz vblank polling) for achievements, Beaten/Mastered tracking, leaderboards, and rich presence. Acts as a zero-overhead no-op outside RecompLauncher.
+- **Portable Data Layout:** All saves (`{data}/Cards`), settings (`{data}/config.ini`), recompiled binaries (`{data}/Recomp`), logs, mods, and cache live strictly under `{data}` so updates never wipe your saves or recompiled setup.
 
 ## Verified Status
 

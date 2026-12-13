@@ -1,0 +1,3 @@
+[submodule "lib/RecompAchievements"]
+	path = lib/RecompAchievements
+	url = https://github.com/elripalda/RecompAchievements.git

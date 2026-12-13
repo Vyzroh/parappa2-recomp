@@ -1,0 +1,122 @@
+name: Release Build (Windows, Linux, macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows-x64
+            os: windows-latest
+            odin_asset: odin-windows-amd64-dev-2026-12.zip
+          - name: Linux-x64
+            os: ubuntu-24.04
+            odin_asset: odin-linux-amd64-dev-2026-12.tar.gz
+          - name: macOS-arm64
+            os: macos-14
+            odin_asset: odin-macos-arm64-dev-2026-12.tar.gz
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install jsonschema for manifest validation
+        run: python -m pip install --upgrade jsonschema
+
+      - name: Verify zero game files in repository
+        run: python tools/verify_clean_repo.py
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build libsdl2-dev libvulkan-dev
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja sdl2 molten-vk
+
+      - name: Install Odin dev-2026-12
+        shell: bash
+        run: |
+          mkdir -p .tools/odin
+          URL="https://github.com/odin-lang/Odin/releases/download/dev-2026-12/${{ matrix.odin_asset }}"
+          curl -fsSL "$URL" -o ".tools/odin/${{ matrix.odin_asset }}"
+          if [[ "${{ matrix.odin_asset }}" == *.zip ]]; then
+            unzip -q ".tools/odin/${{ matrix.odin_asset }}" -d .tools/odin
+          else
+            tar -xzf ".tools/odin/${{ matrix.odin_asset }}" -C .tools/odin
+          fi
+          ODIN_BIN="$(find .tools/odin -maxdepth 3 \( -name odin -o -name odin.exe \) -type f | head -n 1)"
+          echo "ODIN=$(cd "$(dirname "$ODIN_BIN")" && pwd)/$(basename "$ODIN_BIN")" >> "$GITHUB_ENV"
+
+      - name: Determine version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build RecompLauncher runner & prepare binaries
+        shell: bash
+        env:
+          PORT_VERSION: ${{ steps.ver.outputs.version }}
+        run: ./setup.sh launcher
+
+      - name: Package & audit clean RecompLauncher release archive
+        run: python tools/package_release.py --version "${{ steps.ver.outputs.version }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: |
+            dist/PaRappa2Recomp-v*.zip
+            dist/PaRappa2Recomp-v*.tar.xz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish archives to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/PaRappa2Recomp-v*.zip
+            artifacts/PaRappa2Recomp-v*.tar.xz
+          generate_release_notes: true

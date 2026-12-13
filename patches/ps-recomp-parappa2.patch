@@ -187,6 +187,51 @@ index 869960c..bfb458a 100644
  	csm2 := tex0 & (1 << 55) != 0
  	csa := u32(tex0 >> 56) & 0x1f
  	n: u32 = (psm == PSMT8 || psm == PSMT8H) ? 256 : 16
+diff --git a/ps2/host/audio.odin b/ps2/host/audio.odin
+index a48a70e..34b74a5 100644
+--- a/ps2/host/audio.odin
++++ b/ps2/host/audio.odin
+@@ -12,9 +12,10 @@ import iop "../iop"
+ @(private)
+ audio_init :: proc(headless: bool) {
+ 	wav, _ := core.env_lookup("WAV")
+-	// Headless runs are unpaced: a device queue would drop the mix.
+-	core.audio_init(iop.MIX_RATE, wav, !headless)
+-	if !headless {core.audio_apply(core.AUDIO_LATENCY_MS)}
++	muted := core.env("MUTE") == "1"
++	// Headless or muted runs skip opening the playback device while keeping SPU2 timing intact.
++	core.audio_init(iop.MIX_RATE, wav, !headless && !muted)
++	if !headless && !muted {core.audio_apply(core.AUDIO_LATENCY_MS)}
+ }
+ 
+ // Mix exactly vblank v (from 1): the game polls voice positions, so how far
+diff --git a/ps2/host/platform.odin b/ps2/host/platform.odin
+index 8d77fee..09e7011 100644
+--- a/ps2/host/platform.odin
++++ b/ps2/host/platform.odin
+@@ -167,6 +167,7 @@ platform_init :: proc(title: cstring) -> bool {
+ 	flags := sdl.WindowFlags{.RESIZABLE}
+ 	if hw && !core.headless {flags += {.VULKAN}}
+ 	if core.headless {flags += {.HIDDEN}}
++	if !core.headless && core.env("FULLSCREEN") == "1" {flags += sdl.WINDOW_FULLSCREEN_DESKTOP}
+ 	win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
+ 		gs.DISP_W * 2, 480 * 2, flags)
+ 	if win == nil {
+@@ -295,7 +296,13 @@ vblank_frame :: proc() {
+ 		if ev.type == .QUIT {quit(0)}
+ 		// Hotplug; also fires at startup for pads already plugged in.
+ 		core.input_event(ev)
+-		if ev.type == .KEYDOWN {state_key(ev.key)}
++		if ev.type == .KEYDOWN {
++			if !core.headless && ev.key.repeat == 0 && (ev.key.keysym.sym == .F11 || (ev.key.keysym.sym == .RETURN && (ev.key.keysym.mod & sdl.KMOD_ALT) != {})) {
++				is_fs := (sdl.GetWindowFlags(win) & sdl.WINDOW_FULLSCREEN_DESKTOP) != {}
++				sdl.SetWindowFullscreen(win, {} if is_fs else sdl.WINDOW_FULLSCREEN_DESKTOP)
++			}
++			state_key(ev.key)
++		}
+ 	}
+ 	// A compat probe's branch: emulated, and nothing else (probe.odin).
+ 	if probe_running() {
 diff --git a/ps2/iop/cdvdman.odin b/ps2/iop/cdvdman.odin
 index ec0ae91..884bd78 100644
 --- a/ps2/iop/cdvdman.odin

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Recompile PaRappa the Rapper 2 (SCUS_971.67) from the user's PS2 ISO and build build/PaRappa2.exe.
+# Build PaRappa the Rapper 2 (SCUS-97167) static PC port & RecompLauncher binaries.
 #
 # Usage:
-#   ./setup.sh                  # recompile (if needed) and build build/PaRappa2.exe
+#   ./setup.sh                  # standalone build: recompile ISO -> build/PaRappa2.exe
+#   ./setup.sh launcher         # RecompLauncher build (zero game data): PaRappa2Prepare + PaRappa2Runner
 #   ./setup.sh rec              # recompile only into port/src/rec
 #   ./setup.sh clean            # clean generated code and build artifacts
 set -euo pipefail
@@ -21,8 +22,13 @@ if [ ! -x "$ODIN" ]; then
 	exit 1
 fi
 
+case "$(uname -s)" in
+	MINGW*|MSYS*|CYGWIN*) EXE=".exe"; IS_WIN=1 ;;
+	*)                    EXE="";     IS_WIN=0 ;;
+esac
+
 if [ "${1:-}" = "clean" ]; then
-	rm -rf port/src/rec build/recomp.exe build/recomp.tsv build/PaRappa2.exe build/SDL2.dll
+	rm -rf port/src/rec build dist
 	echo "cleaned generated files."
 	exit 0
 fi
@@ -45,7 +51,51 @@ if [ -f patches/ps-recomp-parappa2.patch ]; then
 	fi
 fi
 
-# Locate ISO image
+mkdir -p build
+COMMIT="$(git -C "$PS_RECOMP" rev-parse HEAD)"
+PORT_VERSION="${PORT_VERSION:-0.1.0}"
+
+copy_sdl_dll() {
+	if [ "$IS_WIN" = "1" ]; then
+		local sdl_dll
+		sdl_dll="$(dirname "$ODIN")/vendor/sdl2/SDL2.dll"
+		if [ -f "$sdl_dll" ]; then
+			cp -f "$sdl_dll" build/SDL2.dll
+		fi
+	fi
+}
+
+if [ "${1:-}" = "launcher" ]; then
+	RL_ACH_DEFINE=""
+	if [ -f lib/RecompAchievements/sdk/CMakeLists.txt ]; then
+		echo "==> Building RecompAchievements SDK (build/rl_ach/)"
+		python3 tools/build_rl_ach.py || python tools/build_rl_ach.py
+		RL_ACH_DEFINE="-define:RL_ACH=true"
+	fi
+
+	echo "==> Building RecompLauncher setup helper (build/PaRappa2Prepare${EXE})"
+	"$ODIN" build prepare/src \
+		-collection:ps="$PS_RECOMP" \
+		-define:COMMIT="$COMMIT" \
+		-o:speed \
+		-out:"build/PaRappa2Prepare${EXE}"
+
+	echo "==> Building RecompLauncher runner (build/PaRappa2Runner${EXE})"
+	"$ODIN" build runner/src \
+		-collection:ps="$PS_RECOMP" \
+		-define:COMMIT="$COMMIT" \
+		-define:PORT_VERSION="$PORT_VERSION" \
+		${RL_ACH_DEFINE} \
+		-use-separate-modules \
+		-o:speed \
+		-out:"build/PaRappa2Runner${EXE}"
+
+	copy_sdl_dll
+	echo "==> RecompLauncher build complete: build/PaRappa2Prepare${EXE}, build/PaRappa2Runner${EXE}"
+	exit 0
+fi
+
+# Locate ISO image for standalone build
 ISO="${PS_DISC:-}"
 if [ -z "$ISO" ] && [ -f local.tsv ]; then
 	ISO="$(awk -F '\t' '$1 == "image" { print $2 }' local.tsv | tr -d '\r')"
@@ -61,10 +111,10 @@ if [ -z "$ISO" ] || [ ! -f "$ISO" ]; then
 	exit 1
 fi
 
-mkdir -p build .local/cards
+mkdir -p .local/cards
 
-echo "==> Building static recompiler (build/recomp.exe)"
-"$ODIN" build "$PS_RECOMP/recomp" -collection:ps="$PS_RECOMP" -o:speed -out:build/recomp.exe
+echo "==> Building static recompiler (build/recomp${EXE})"
+"$ODIN" build "$PS_RECOMP/recomp" -collection:ps="$PS_RECOMP" -o:speed -out:"build/recomp${EXE}"
 
 {
 	cat tools/recomp.tsv
@@ -72,20 +122,15 @@ echo "==> Building static recompiler (build/recomp.exe)"
 } > build/recomp.tsv
 
 echo "==> Statically recompiling SCUS_971.67 from '$ISO' -> port/src/rec/"
-./build/recomp.exe build/recomp.tsv
+"./build/recomp${EXE}" build/recomp.tsv
 
 if [ "${1:-}" = "rec" ]; then
 	du -sh port/src/rec
 	exit 0
 fi
 
-COMMIT="$(git -C "$PS_RECOMP" rev-parse HEAD)"
-echo "==> Building native PC port (build/PaRappa2.exe)"
-"$ODIN" build port/src -collection:ps="$PS_RECOMP" -define:COMMIT="$COMMIT" -use-separate-modules -o:speed -out:build/PaRappa2.exe
+echo "==> Building standalone native PC port (build/PaRappa2${EXE})"
+"$ODIN" build port/src -collection:ps="$PS_RECOMP" -define:COMMIT="$COMMIT" -use-separate-modules -o:speed -out:"build/PaRappa2${EXE}"
 
-SDL_DLL="$(dirname "$ODIN")/vendor/sdl2/SDL2.dll"
-if [ -f "$SDL_DLL" ]; then
-	cp -f "$SDL_DLL" build/SDL2.dll
-fi
-
-echo "==> Build complete: build/PaRappa2.exe"
+copy_sdl_dll
+echo "==> Build complete: build/PaRappa2${EXE}"
