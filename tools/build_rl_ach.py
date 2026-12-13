@@ -21,13 +21,33 @@ BUILD_DIR = REPO_ROOT / "build" / "rl_ach"
 
 
 def find_vcvars64() -> Path | None:
-    for root in (
-        Path(r"C:\Program Files\Microsoft Visual Studio\2022"),
-        Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022"),
-        Path(r"C:\Program Files\Microsoft Visual Studio\2019"),
+    vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
+    if vswhere.is_file():
+        try:
+            inst = subprocess.check_output(
+                [
+                    str(vswhere),
+                    "-latest",
+                    "-products", "*",
+                    "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property", "installationPath",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if inst:
+                cand = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                if cand.is_file():
+                    return cand
+        except Exception:
+            pass
+    for base in (
+        Path(r"C:\Program Files\Microsoft Visual Studio"),
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio"),
     ):
-        for edition in ("Enterprise", "Professional", "Community", "BuildTools"):
-            cand = root / edition / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+        if not base.is_dir():
+            continue
+        for cand in sorted(base.glob("*/*/VC/Auxiliary/Build/vcvars64.bat"), reverse=True):
             if cand.is_file():
                 return cand
     return None
