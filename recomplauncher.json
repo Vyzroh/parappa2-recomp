@@ -58,7 +58,7 @@
         "Video/backend": "Vulkan"
       },
       "new": {
-        "Video/scale": "3",
+        "Video/scale": "auto",
         "Video/backend": "Vulkan",
         "Video/upscaler": "linear",
         "Video/fullscreen": "false",
@@ -76,8 +76,9 @@
       "id": "scale",
       "group": "Display",
       "label": "Internal Resolution",
-      "help": "Internal PS2 Graphics Synthesizer rendering scale (Vulkan).",
+      "help": "Internal PS2 Graphics Synthesizer rendering scale (Vulkan). Auto picks 3x, or a lower scale on integrated graphics to hold full speed.",
       "choices": [
+        { "label": "Auto (recommended)", "set": { "Video/scale": "auto" } },
         { "label": "1x Native (640x448)", "set": { "Video/scale": "1" } },
         { "label": "2x (1280x896)", "set": { "Video/scale": "2" } },
         { "label": "3x (1920x1344)", "set": { "Video/scale": "3" } },
@@ -85,14 +86,14 @@
         { "label": "6x (3840x2688)", "set": { "Video/scale": "6" } }
       ],
       "defaults": {
-        "Video/scale": "3"
+        "Video/scale": "auto"
       }
     },
     {
       "id": "backend",
       "group": "Display",
       "label": "Graphics Backend",
-      "help": "Vulkan is recommended for full-speed upscaled rendering. Software uses the accurate CPU GS renderer.",
+      "help": "Vulkan is recommended for full-speed upscaled rendering. Software uses the accurate CPU GS renderer on up to four processor cores.",
       "choices": [
         { "label": "Vulkan", "set": { "Video/backend": "Vulkan" } },
         { "label": "Software", "set": { "Video/backend": "Software" } }

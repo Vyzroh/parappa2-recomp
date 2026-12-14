@@ -1,5 +1,5 @@
 diff --git a/core/audio.odin b/core/audio.odin
-index 125603e..b8b8b1a 100644
+index 125603e..ff5031c 100644
 --- a/core/audio.odin
 +++ b/core/audio.odin
 @@ -30,8 +30,9 @@ import sdl "vendor:sdl2"
@@ -14,6 +14,109 @@ index 125603e..b8b8b1a 100644
  
  // Largest playback rate correction that keeps the queue at its target: 0.5%,
  // about 9 cents of pitch.
+@@ -66,8 +67,19 @@ Audio_Speed :: struct {
+ 	count:     int,
+ 	candidate: f64,
+ 	sustained: bool,
++	// While sustained: the last window's own speed, which the next window's
++	// is averaged with.
++	last:      f64,
+ }
+ 
++// The emulated speed to stretch sound for, from the time each host frame
++// took, a window of AUDIO_SPEED_SAMPLES frames at a time. While the host
++// stays slow each window is averaged with the one before it: a slow host's
++// frame times are uneven, every change of speed is a change of pitch, and a
++// window's speed taken as it was measured steps the pitch several times a
++// second. The two windows cover equal emulated time, so their harmonic mean
++// is still the time the host took and the queue gets the sound it plays;
++// windows that alternate come to one steady speed.
+ audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_seconds: f64) -> f64 {
+ 	if expected_seconds <= 0 || elapsed_seconds <= 0 || elapsed_seconds > expected_seconds * 4 {
+ 		state.elapsed, state.count, state.candidate = 0, 0, 0
+@@ -85,8 +97,13 @@ audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_second
+ 		state.value, state.candidate, state.sustained = 1, 0, false
+ 		return state.value
+ 	}
+-	if target < AUDIO_SPEED_IMMEDIATE || state.sustained {
+-		state.value, state.candidate, state.sustained = target, 0, true
++	if state.sustained {
++		state.value = 2 / (1 / state.last + 1 / target)
++		state.last = target
++		return state.value
++	}
++	if target < AUDIO_SPEED_IMMEDIATE {
++		state.value, state.last, state.candidate, state.sustained = target, target, 0, true
+ 		return state.value
+ 	}
+ 	// A moderate one-window delay is usually scheduler jitter. Two consecutive
+@@ -97,7 +114,7 @@ audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_second
+ 		return state.value
+ 	}
+ 	state.value = 2 / (1 / state.candidate + 1 / target)
+-	state.candidate, state.sustained = 0, true
++	state.last, state.candidate, state.sustained = target, 0, true
+ 	return state.value
+ }
+ 
+@@ -150,6 +167,9 @@ audio: struct {
+ 	// oldest first.
+ 	stretch_pos:  f64,
+ 	stretch_prev: [3][2]i16,
++	// The step the last batch ended at (0: none yet): the next batch's
++	// starts from it.
++	step_last:    f64,
+ 	stretch_buf:  [AUDIO_STRETCH_MAX][2]i16,
+ 	silence:      [1024][2]i16,
+ 	dump:         ^os.File,
+@@ -245,8 +265,16 @@ audio_push :: proc(frames: [][2]i16, speed: f64 = 1, pace: Audio_Pace = .Paced)
+ 		}
+ 	}
+ 	step := audio_step(&audio.rate_ctl, queued, audio.target, len(frames), audio.rate, speed)
++	// The step moves from the last batch's to this one's across the batch: a
++	// change of speed is then a glide in pitch, not a step.
++	from := audio.step_last == 0 ? step : audio.step_last
++	audio.step_last = step
++	total := f64(len(frames))
+ 	for i := 0; i < len(frames); i += AUDIO_CHUNK {
+-		audio_queue(audio_resample(frames[i:][:min(AUDIO_CHUNK, len(frames) - i)], step))
++		n := min(AUDIO_CHUNK, len(frames) - i)
++		s0 := from + (step - from) * f64(i) / total
++		s1 := from + (step - from) * f64(i + n) / total
++		audio_queue(audio_resample(frames[i:][:n], s0, s1))
+ 	}
+ }
+ 
+@@ -340,15 +368,17 @@ audio_queue :: proc(frames: [][2]i16) {
+ 	}
+ }
+ 
+-// Resample up to AUDIO_CHUNK frames to 1/step times their length by cubic
++// Resample up to AUDIO_CHUNK frames to 1/step times their length, the step
++// going from step0 at the chunk's first frame to step1 past its last, by cubic
+ // (Catmull-Rom) interpolation, one frame behind so the frame after each
+ // interpolated pair is always at hand. Linear interpolation is a lowpass
+ // wherever the fraction sits near one half, and at a step this close to 1 it
+ // sits there for seconds: about 3 dB down at 12 kHz, 6 dB at 16 kHz. The
+ // previous chunk's last three frames join the two.
+ @(private = "file")
+-audio_resample :: proc(frames: [][2]i16, step: f64) -> [][2]i16 {
+-	assert(len(frames) <= AUDIO_CHUNK && step >= AUDIO_MIN_SPEED * (1 - AUDIO_RATE_MAX))
++audio_resample :: proc(frames: [][2]i16, step0, step1: f64) -> [][2]i16 {
++	assert(len(frames) <= AUDIO_CHUNK && min(step0, step1) >= AUDIO_MIN_SPEED * (1 - AUDIO_RATE_MAX))
++	slope := (step1 - step0) / f64(len(frames))
+ 	// Frame k of the chunk, or of the previous one for k in -3 ..< 0.
+ 	at :: proc(frames: [][2]i16, k: int) -> [2]i16 {
+ 		return k < 0 ? audio.stretch_prev[3 + k] : frames[k]
+@@ -364,7 +394,7 @@ audio_resample :: proc(frames: [][2]i16, step: f64) -> [][2]i16 {
+ 			audio.stretch_buf[n][c] = i16(clamp(y, -32768, 32767))
+ 		}
+ 		n += 1
+-		audio.stretch_pos += step
++		audio.stretch_pos += step0 + slope * audio.stretch_pos
+ 	}
+ 	audio.stretch_pos -= f64(len(frames))
+ 	for k in 0 ..< 3 {
 diff --git a/core/disc/disc.odin b/core/disc/disc.odin
 index 108dd4c..672eed8 100644
 --- a/core/disc/disc.odin
@@ -145,7 +248,7 @@ index eccb99b..eccc363 100644
  
  // The longest value a row keeps, in bytes; a longer row is skipped.
 diff --git a/core/vulkan.odin b/core/vulkan.odin
-index a643e78..35f6b8f 100644
+index a643e78..1e56c29 100644
 --- a/core/vulkan.odin
 +++ b/core/vulkan.odin
 @@ -7,6 +7,8 @@ package core
@@ -157,17 +260,23 @@ index a643e78..35f6b8f 100644
  import vk "vendor:vulkan"
  
  Vk_Buf :: struct {
-@@ -39,6 +41,9 @@ vkc: struct {
+@@ -39,6 +41,15 @@ vkc: struct {
  	// Fragment shader pixel interlock is on: needed, or wanted and the
  	// device has it with storage images of extended formats (on then too).
  	interlock:  bool,
++	// The device is an integrated GPU (it shares the host's memory and
++	// is the slow kind: gs.hw_init's automatic scale is lower on one).
++	integrated: bool,
++	// The device's subPixelPrecisionBits: how finely the rasterizer places
++	// a vertex inside a pixel.
++	sub_px_bits: u32,
 +	pipe_cache:      vk.PipelineCache,
 +	pipe_cache_path: string,
 +	pipe_cache_size: int,
  }
  
  // Report a failed call; false when it failed.
-@@ -125,11 +130,21 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -125,11 +136,21 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  	}
  	devs := make([]vk.PhysicalDevice, n, context.temp_allocator)
  	vk.EnumeratePhysicalDevices(vkc.instance, &n, raw_data(devs))
@@ -189,7 +298,7 @@ index a643e78..35f6b8f 100644
  		lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
  			sType = .PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT,
  		}
-@@ -144,6 +159,10 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -144,6 +165,10 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		vk.GetPhysicalDeviceFeatures2(d, &f2)
  		if !v13.synchronization2 || !v13.shaderDemoteToHelperInvocation || !f2.features.independentBlend {continue}
  		if pixel_interlock && !lock.fragmentShaderPixelInterlock {continue}
@@ -200,7 +309,7 @@ index a643e78..35f6b8f 100644
  		qn: u32
  		vk.GetPhysicalDeviceQueueFamilyProperties(d, &qn, nil)
  		qs := make([]vk.QueueFamilyProperties, qn, context.temp_allocator)
-@@ -155,16 +174,43 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -155,22 +180,64 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  				vk.GetPhysicalDeviceSurfaceSupportKHR(d, u32(i), vkc.surface, &present)
  				if !present {continue}
  			}
@@ -243,10 +352,34 @@ index a643e78..35f6b8f 100644
 +				v13.synchronization2, v13.shaderDemoteToHelperInvocation, f2.features.independentBlend, lock.fragmentShaderPixelInterlock,
 +			)
 +		}
++		fmt.eprintln("vulkan: a newer graphics driver may add what is missing (AMD on Windows: Adrenalin 24.12.1 or later)")
  		vk_release()
  		return false
  	}
-@@ -195,17 +241,21 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+-	props: vk.PhysicalDeviceProperties
+-	vk.GetPhysicalDeviceProperties(vkc.phys, &props)
+-	fmt.eprintfln("vulkan: %s", cstring(&props.deviceName[0]))
++	// The driver's own name and version (AMD's is the Adrenalin release), for
++	// reports: which features a device has follows its driver.
++	drv := vk.PhysicalDeviceDriverProperties {
++		sType = .PHYSICAL_DEVICE_DRIVER_PROPERTIES,
++	}
++	props2 := vk.PhysicalDeviceProperties2 {
++		sType = .PHYSICAL_DEVICE_PROPERTIES_2,
++		pNext = &drv,
++	}
++	vk.GetPhysicalDeviceProperties2(vkc.phys, &props2)
++	props := props2.properties
++	fmt.eprintfln(
++		"vulkan: %s (vendor %04x, driver %s %s)",
++		cstring(&props.deviceName[0]), props.vendorID, cstring(&drv.driverName[0]), cstring(&drv.driverInfo[0]),
++	)
++	vkc.integrated = props.deviceType == .INTEGRATED_GPU
++	vkc.sub_px_bits = props.limits.subPixelPrecisionBits
+ 	vk.GetPhysicalDeviceMemoryProperties(vkc.phys, &vkc.mem_props)
+ 	ne: u32
+ 	vk.EnumerateDeviceExtensionProperties(vkc.phys, nil, &ne, nil)
+@@ -195,17 +262,26 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  	// floor division in hi_draw.glsl, now exact integer arithmetic (floordiv),
  	// so a device with int64 but no float64 (Apple's MoltenVK) draws hi-res.
  	vkc.wide = bool(have.shaderInt64)
@@ -272,13 +405,18 @@ index a643e78..35f6b8f 100644
 +			}
 +			vk.GetPhysicalDeviceFeatures2(vkc.phys, &f2)
 +			vkc.interlock = bool(lock.fragmentShaderPixelInterlock)
++			// AMD's Windows driver has pixel interlock from Adrenalin
++			// 24.12.1; without it the GS draws by the slower path.
++			if !vkc.interlock && props.vendorID == 0x1002 && ODIN_OS == .Windows {
++				fmt.eprintln("vulkan: this driver has no fragment shader pixel interlock; AMD's Adrenalin 24.12.1 or later may add it, for full speed")
++			}
  		}
 -		vk.GetPhysicalDeviceFeatures2(vkc.phys, &f2)
 -		vkc.interlock = bool(lock.fragmentShaderPixelInterlock)
  	}
  
  	lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
-@@ -235,7 +285,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -235,7 +311,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  			independentBlend         = true,
  			fragmentStoresAndAtomics = true,
  			shaderInt64              = b32(vkc.wide),
@@ -287,7 +425,7 @@ index a643e78..35f6b8f 100644
  		},
  	}
  	prio: f32 = 1
-@@ -275,9 +325,56 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -275,9 +351,56 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		vk_release()
  		return false
  	}
@@ -344,7 +482,7 @@ index a643e78..35f6b8f 100644
  // Undo vk_instance and vk_device, or as much of them as was made: the
  // command pool, device, surface and instance destroyed and the loader
  // unloaded, so a caller whose device would not do starts again clean (or
-@@ -285,9 +382,11 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -285,9 +408,11 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  vk_release :: proc() {
  	if vkc.device != nil {
  		vk.DeviceWaitIdle(vkc.device)
@@ -356,7 +494,7 @@ index a643e78..35f6b8f 100644
  	if vkc.instance != nil {
  		if vkc.surface != 0 {vk.DestroySurfaceKHR(vkc.instance, vkc.surface, nil)}
  		vk.DestroyInstance(vkc.instance, nil)
-@@ -407,7 +506,7 @@ vk_compute_pipeline :: proc(code: []u8, layout: vk.PipelineLayout) -> (p: vk.Pip
+@@ -407,7 +532,7 @@ vk_compute_pipeline :: proc(code: []u8, layout: vk.PipelineLayout) -> (p: vk.Pip
  		stage = {sType = .PIPELINE_SHADER_STAGE_CREATE_INFO, stage = {.COMPUTE}, module = m, pName = "main"},
  		layout = layout,
  	}
@@ -365,7 +503,7 @@ index a643e78..35f6b8f 100644
  	return
  }
  
-@@ -483,7 +582,7 @@ vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: [
+@@ -483,7 +608,7 @@ vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: [
  		pDynamicState       = &dyn,
  		layout              = layout,
  	}
@@ -374,6 +512,18 @@ index a643e78..35f6b8f 100644
  	return
  }
  
+diff --git a/docs/testing.md b/docs/testing.md
+index 4e86da9..7b6395d 100644
+--- a/docs/testing.md
++++ b/docs/testing.md
+@@ -29,6 +29,7 @@ odin run tests/gs_decode -collection:ps=.
+ odin run tests/gs_scanout -collection:ps=.
+ odin run tests/gs_upload -collection:ps=.
+ odin run tests/gs_hw -collection:ps=.
++odin run tests/gs_overlap -collection:ps=. -o:speed
+ odin run tests/gs_texpack -collection:ps=.
+ odin run tests/vu_macro -collection:ps=.
+ odin run tests/vu_micro -collection:ps=.
 diff --git a/ps2/bus.odin b/ps2/bus.odin
 index ccb1570..ff92492 100644
 --- a/ps2/bus.odin
@@ -552,7 +702,7 @@ index c8ef785..f899f05 100644
  			bilinear = t1 & (1 << 5) != 0,
  			wms      = u32(cl) & 3,
 diff --git a/ps2/gs/gpu.odin b/ps2/gs/gpu.odin
-index f11d981..2eeedde 100644
+index f11d981..3e8979a 100644
 --- a/ps2/gs/gpu.odin
 +++ b/ps2/gs/gpu.odin
 @@ -6,7 +6,7 @@
@@ -573,8 +723,14 @@ index f11d981..2eeedde 100644
  // Hw_State.flags bits 16-18, past Hw_Flag: bit 16 is set when the texture
  // is a texture pack's replacement (texpack.odin), read from tpack.buf at
  // dec; bits 17-18 are its k, 2^k times the texture's size a side.
-@@ -146,6 +146,8 @@ snap_mut: int = #config(SNAP_MUT, 0)
+@@ -144,8 +144,14 @@ snap_mut: int = #config(SNAP_MUT, 0)
+ // takes the frame block past pw_px's right edge as marked.
+ @(private)
  pw_mut: int = #config(PW_MUT, 0)
++// Without pixel interlock, a primitive that meets an earlier one's blocks
++// starts a new pass whatever their shapes (OVERLAP=0, and tests/gs_hw).
++@(private)
++ov_off: bool
  @(private)
  PACK_MASK :: 7 << PACK_SHIFT
 +@(private)
@@ -582,7 +738,7 @@ index f11d981..2eeedde 100644
  
  // Push constants, as declared by each shader.
  @(private)
-@@ -247,11 +249,20 @@ Dec_Entry :: struct {
+@@ -247,11 +253,20 @@ Dec_Entry :: struct {
  	off, stride: u32,
  	seq:         u64, // hw.seq when decoded
  }
@@ -604,7 +760,7 @@ index f11d981..2eeedde 100644
  	cur:                 int,
  	shown:               int, // slot whose scan holds the last frame hw_frame put out
  	vram:                core.Vk_Buf,
-@@ -265,10 +276,12 @@ hw: struct {
+@@ -265,10 +280,12 @@ hw: struct {
  	draw_set:            vk.DescriptorSet,
  	descriptor_vram:     bool,
  	comp_layout:         vk.PipelineLayout,
@@ -618,7 +774,7 @@ index f11d981..2eeedde 100644
  	// Window only, for interlaced frame mode (frame_fields): the last
  	// scanout, and the picture shown, the average of it and the one before.
  	last, pres:          core.Vk_Buf,
-@@ -409,6 +422,9 @@ hw: struct {
+@@ -409,6 +426,9 @@ hw: struct {
  	snap_wbits:          [PAGES]u32,
  	snap_wblk:           [PAGES]u32,
  	snap_rblk:           [PAGES]u32,
@@ -628,24 +784,68 @@ index f11d981..2eeedde 100644
  	// A primitive whose texture blocks miss every block it writes reads
  	// local memory in place of hw.snap (snap_direct). dirty_blk holds the
  	// blocks of each page drawn since the last barrier, valid for the pages
-@@ -447,6 +463,7 @@ hw: struct {
+@@ -435,6 +455,24 @@ hw: struct {
+ 	barriers:            u64, // memory barriers recorded
+ 	direct_draws:        u64,
+ 	direct_splits:       u64,
++	// Without pixel interlock: the shapes of the open pass's primitives
++	// (overlap.odin), which say whether the next one can write a pixel of
++	// theirs when it meets their blocks. They hold for primitives drawn to
++	// one frame and depth buffer (key) whose pages no two pixels share: the
++	// rows the scissors span (y0..y1) inside the width (x1), with zte the
++	// depth buffer's off the frame's. mixed: a primitive of the pass is not
++	// among them (no shape, no room, other buffers), so the blocks decide
++	// until the pass ends. eps: how far the rasterizer may move a vertex, in
++	// GS pixels.
++	ov:                  struct {
++		n:          int,
++		mixed, zte: bool,
++		key:        [5]u32,
++		y0, y1, x1: u32,
++		eps:        f64,
++		box:        [OV_CAP]#simd[4]f32,
++		shape:      [OV_CAP]Ov_Shape,
++	},
+ 	// The transfer being gathered into one dispatch.
+ 	up:                  struct {
+ 		active:                                bool,
+@@ -445,8 +483,15 @@ hw: struct {
+ 
+ // Start the Vulkan GS: false, reported, when there is no device that will
  // do; a later failure ends the game (core's helpers).
++// The resolution scale hw_init started with (the one it picked, given 0).
++hw_scale :: proc() -> u32 {
++	return hw.scale
++}
++
  hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
- 	hw.scale, hw.window = scale, win != nil
+-	hw.scale, hw.window = scale, win != nil
++	scale := scale
++	hw.window = win != nil
 +	hw.rendered_blk = {}
  	exts: [dynamic]cstring
  	if win != nil {
  		n: u32
-@@ -460,7 +477,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
+@@ -460,7 +505,17 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
  		core.vk_release()
  		return false
  	}
 -	if !core.vk_device(pixel_interlock = true) {return false}
 +	if !core.vk_device(pixel_interlock = false, want_interlock = true) {return false}
++	// Scale 0 is the host's "pick one": 3, or less on an integrated GPU,
++	// which shades scale^2 samples a pixel on shared memory; least without
++	// pixel interlock, where every store is an atomic pair.
++	auto := scale == 0
++	if auto {scale = !core.vkc.integrated ? 3 : core.vkc.interlock ? 2 : 1}
++	hw.scale = scale
++	// A vertex lands within a step of the rasterizer's sub-pixel grid of its
++	// place, and as much again for the arithmetic on the way there.
++	hw.ov.eps = (1 / f64(u64(1) << min(core.vkc.sub_px_bits, 32)) + 1.0 / 256) / f64(scale)
++	ov_off = core.env("OVERLAP") == "0"
  	hw_on = true
  	if win != nil {swap_create()}
  
-@@ -493,7 +510,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
+@@ -493,7 +548,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
  
  	props: vk.PhysicalDeviceProperties
  	vk.GetPhysicalDeviceProperties(core.vkc.phys, &props)
@@ -654,7 +854,7 @@ index f11d981..2eeedde 100644
  	if hw.descriptor_vram {
  		binding := vk.DescriptorSetLayoutBinding {
  			binding         = 0,
-@@ -553,25 +570,35 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
+@@ -553,25 +608,40 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
  		hw.fsr_on = false
  	}
  
@@ -665,7 +865,12 @@ index f11d981..2eeedde 100644
  	vk.CmdFillBuffer(hw.slots[0].cmd, hw.clut_cur.buf, 0, vk.DeviceSize(vk.WHOLE_SIZE), 0)
 -	fmt.eprintfln("gs: GPU renderer, scale %d", scale)
 +	core.vk_pipeline_cache_save()
-+	fmt.eprintfln("gs: GPU renderer, scale %d%s", scale, core.vkc.interlock ? "" : " (no-interlock compatibility mode)")
++	fmt.eprintfln(
++		"gs: GPU renderer, scale %d%s%s",
++		scale,
++		auto ? (core.vkc.integrated ? " (automatic: integrated GPU)" : " (automatic)") : "",
++		core.vkc.interlock ? "" : " (no-interlock compatibility mode)",
++	)
  	if hw.fsr_on {fmt.eprintln("gs: FSR 1 EASU + RCAS output scaling")}
  	return true
  }
@@ -700,7 +905,14 @@ index f11d981..2eeedde 100644
  }
  
  // ------------------------------------------------------------- commands
-@@ -587,12 +614,23 @@ hw_barrier :: proc(cmd: vk.CommandBuffer) {
+@@ -581,18 +651,30 @@ hw_barrier :: proc(cmd: vk.CommandBuffer) {
+ 	hw_op_barrier(cmd)
+ 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
+ 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
++	hw.ov.n, hw.ov.mixed = 0, false
+ 	hw.pw_live = false
+ 	hw.z_low, hw.z_w32 = {}, {}
+ 	hw.fb_marked, hw.tex_ok, hw.own_ok = false, false, false
  	hw.op_due = false
  }
  
@@ -725,7 +937,7 @@ index f11d981..2eeedde 100644
  	hw.barriers += 1
  	hw.ops, hw.drawn = {}, false
  }
-@@ -654,6 +692,7 @@ hw_begin_slot :: proc() {
+@@ -654,6 +736,7 @@ hw_begin_slot :: proc() {
  	assert(hw.clut_npend == 0, "gs: CLUT loads left pending past a slot")
  	clear(&hw_cluts) // their copies are in the other slot's ring
  	hw.rendering = false
@@ -733,7 +945,7 @@ index f11d981..2eeedde 100644
  	hw.barrier_due, hw.op_due = true, false // orders this slot after the previous one
  }
  
-@@ -665,12 +704,11 @@ hw_end_render :: proc() {
+@@ -665,12 +748,11 @@ hw_end_render :: proc() {
  	}
  }
  
@@ -748,15 +960,16 @@ index f11d981..2eeedde 100644
  	if !hw.rendering {
  		if hw.barrier_due {
  			hw_barrier(s.cmd)
-@@ -683,7 +721,6 @@ hw_flush_draws :: proc() {
+@@ -683,7 +765,7 @@ hw_flush_draws :: proc() {
  			layerCount = 1,
  		}
  		vk.CmdBeginRendering(s.cmd, &info)
 -		vk.CmdBindPipeline(s.cmd, .GRAPHICS, hw.prim)
++		ov_stats.passes += 1
  		if hw.descriptor_vram {
  			vk.CmdBindDescriptorSets(s.cmd, .GRAPHICS, hw.draw_layout, 0, 1, &hw.draw_set, 0, nil)
  		}
-@@ -693,22 +730,23 @@ hw_flush_draws :: proc() {
+@@ -693,22 +775,23 @@ hw_flush_draws :: proc() {
  		vk.CmdPushConstants(s.cmd, hw.draw_layout, {.VERTEX, .FRAGMENT}, 0, size_of(pc), &pc)
  		hw.rendering = true
  	}
@@ -794,7 +1007,15 @@ index f11d981..2eeedde 100644
  	hw.batch = s.nverts
  	hw.clip = CLIP_EMPTY
  }
-@@ -920,8 +958,15 @@ hw_flush_upload_run :: proc() {
+@@ -873,6 +956,7 @@ hw_split :: proc() {
+ 	hw.barrier_due, hw.op_due = true, false
+ 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
+ 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
++	hw.ov.n, hw.ov.mixed = 0, false
+ 	hw.pw_live = false
+ 	hw.z_low, hw.z_w32 = {}, {}
+ 	hw.fb_marked, hw.tex_ok, hw.own_ok = false, false, false
+@@ -920,8 +1004,15 @@ hw_flush_upload_run :: proc() {
  		count  = u.count,
  		layers = hw.scale * hw.scale,
  	}
@@ -811,7 +1032,7 @@ index f11d981..2eeedde 100644
  	if tex_hook_on {tdump_flushed(span)}
  	// An upload no queued work touches runs now, ahead of the open pass's
  	// draws and CLUT loads (recorded at hw_close_pass), and the pass goes on.
-@@ -961,7 +1006,7 @@ hw_submit :: proc(wait, signal: vk.Semaphore) {
+@@ -961,7 +1052,7 @@ hw_submit :: proc(wait, signal: vk.Semaphore) {
  hw_overflow :: proc() {
  	hw_flush_upload()
  	hw_submit(0, 0) // it ends the pass
@@ -820,7 +1041,7 @@ index f11d981..2eeedde 100644
  	hw_begin_slot()
  }
  
-@@ -1031,6 +1076,7 @@ hw_copy :: proc(sbp, sbw, spsm, dbp, dbw, dpsm, sx, sy, dx, dy, w, h: u32) {
+@@ -1031,6 +1122,7 @@ hw_copy :: proc(sbp, sbw, spsm, dbp, dbw, dpsm, sx, sy, dx, dy, w, h: u32) {
  	pages_mark(&op.src, rect_pages(spsm, sbp, sbw, sx, sy, w, h))
  	pages_mark(&op.dst, dst)
  	pages_write(dst)
@@ -828,7 +1049,28 @@ index f11d981..2eeedde 100644
  	hw_dispatch(hw.copy, &pc, (w + 7) / 8, (h + 7) / 8, &op)
  }
  
-@@ -1523,6 +1569,7 @@ box_page :: #force_inline proc(p, blk, bits: u32, test: ^[PAGES]u32, on: ^Page_S
+@@ -1289,6 +1381,20 @@ probe_hw_own_off :: proc(off: bool) {
+ 	own_off = off
+ }
+ 
++// Test hooks for tests/gs_hw: the passes and primitives so far and, without
++// pixel interlock, the primitives that met an earlier one's blocks, split
++// from it or kept in its pass by their shapes (ov_stats); whether the shapes
++// are left out (ov_off).
++probe_hw_overlap :: proc() -> Ov_Stats {
++	gst_join(.Probe)
++	return ov_stats
++}
++probe_hw_overlap_off :: proc(off: bool) -> (was: bool) {
++	gst_join(.Probe)
++	was, ov_off = ov_off, off
++	return
++}
++
+ // Test hooks for tests/gs_hw: primitives that read their texture in place
+ // of hw.snap (snap_direct) so far, and the passes split for a later write
+ // to blocks read that way; the mutant of snap_direct to run (direct_mut).
+@@ -1523,6 +1629,7 @@ box_page :: #force_inline proc(p, blk, bits: u32, test: ^[PAGES]u32, on: ^Page_S
  	hw.page_seq[p] = hw.seq
  	hw.snap_wbits[p] |= bits
  	hw.snap_wblk[p] |= blk
@@ -836,7 +1078,58 @@ index f11d981..2eeedde 100644
  	if hw.wblk_on[p / 64] & bit == 0 {
  		hw.wblk_on[p / 64] |= bit
  		hw.dirty_blk[p] = 0
-@@ -1708,6 +1755,73 @@ rect_pages :: proc(psm, bp, bw, x0, y0, w, h: u32) -> [2]u32 {
+@@ -1678,6 +1785,50 @@ clip_box :: #force_inline proc(c: ^Ctx, lo, hi: [2]f32, far: f32) -> ([4]u32, bo
+ 	return {u32(x0), u32(y0), u32(x1), u32(y1)}, true
+ }
+ 
++// Whether shape s, of a primitive about to be drawn under c, shares no
++// sample with a primitive of the open pass: every one of the pass has its
++// shape in hw.ov, drawn to c's buffers, and each is apart from s (ov_apart).
++// A pixel is then a word of its own in each buffer, where the rows drawn to
++// lie inside the buffers' width and, with depth in use, the depth buffer's
++// pages are off the frame's.
++@(private)
++ov_clear :: proc(c: ^Ctx, s: ^Ov_Shape) -> bool {
++	o := &hw.ov
++	if o.mixed || o.n == 0 || o.key != ([5]u32{c.fpsm, c.fbp, c.fbw, c.zpsm, c.zbp}) {return false}
++	if max(o.x1, u32(c.sx1)) >= c.fbw * 64 {return false}
++	y0, y1 := min(o.y0, u32(c.sy0)), max(o.y1, u32(c.sy1))
++	fb := page_span(c.fpsm, c.fbp, c.fbw, y0, y1)
++	if fb[1] >= PAGES {return false}
++	if o.zte || c.zte {
++		z := page_span(c.zpsm, c.zbp, c.fbw, y0, y1)
++		if z[1] >= PAGES || spans_meet(fb, z) {return false}
++	}
++	for i in 0 ..< o.n {
++		if ov_box_meets(o.box[i], s) && !ov_parts(&o.shape[i], s, o.eps) {return false}
++	}
++	return true
++}
++
++// Add the shape of a primitive being drawn under c to the open pass's.
++@(private)
++ov_add :: proc(c: ^Ctx, s: ^Ov_Shape, ok: bool) {
++	o := &hw.ov
++	if o.mixed {return}
++	key := [5]u32{c.fpsm, c.fbp, c.fbw, c.zpsm, c.zbp}
++	if !ok || o.n == OV_CAP || o.n > 0 && key != o.key {
++		o.mixed = true
++		return
++	}
++	if o.n == 0 {
++		o.key, o.zte = key, false
++		o.y0, o.y1, o.x1 = u32(c.sy0), u32(c.sy1), u32(c.sx1)
++	}
++	o.y0, o.y1, o.x1 = min(o.y0, u32(c.sy0)), max(o.y1, u32(c.sy1)), max(o.x1, u32(c.sx1))
++	o.zte ||= c.zte
++	o.box[o.n], o.shape[o.n] = ov_box(s), s^
++	o.n += 1
++}
++
+ // A box holding prim_write's for the primitive of `kind` in the vertex
+ // queue, before hw_draw builds its vertices: those take x and y from the
+ // queue, a line's moved up to 1 down or right, a point's floored and its far
+@@ -1708,6 +1859,73 @@ rect_pages :: proc(psm, bp, bw, x0, y0, w, h: u32) -> [2]u32 {
  	return page_span(psm, bp, bw, y0, y0 + h - 1)
  }
  
@@ -910,7 +1203,7 @@ index f11d981..2eeedde 100644
  // Record a write to the pages of span (see hw.seq).
  @(private)
  pages_write :: proc(span: [2]u32) {
-@@ -2190,7 +2304,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
+@@ -2190,7 +2408,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
  	// is written.
  	if c.tme {
  		st.dec, st.dec_ls = hw.state.dec, hw.state.dec_ls
@@ -919,7 +1212,7 @@ index f11d981..2eeedde 100644
  	}
  	if hw.state_ok && st == hw.state && (!c.tme || hw.dec_seq == hw.seq) {return hw.state_idx}
  	zr := c.zte && c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
-@@ -2201,7 +2315,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
+@@ -2201,7 +2419,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
  	meet := false
  	for l in levels[:nl] {meet ||= spans_meet(l, fb) || spans_meet(l, z)}
  	if c.tme {
@@ -928,7 +1221,7 @@ index f11d981..2eeedde 100644
  		// A texture pack's replacement, read in place of local memory.
  		pack, k: u32
  		if tex_hook_on {pack, k = tdump_bind(c, tex)}
-@@ -2213,6 +2327,10 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
+@@ -2213,6 +2431,10 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
  		} else {
  			st.dec, st.dec_ls = hw_dec(t, &st, tex)
  		}
@@ -939,7 +1232,7 @@ index f11d981..2eeedde 100644
  		hw.dec_seq = hw.seq
  		// Not decoded and sharing a page with the frame or depth buffer: the
  		// pages as they stand before the primitive, or for a primitive that
-@@ -2371,6 +2489,58 @@ sprite_snap :: proc(vs: []Hw_Vert, point: bool, fst: bool, tw, th: u32) {
+@@ -2371,6 +2593,58 @@ sprite_snap :: proc(vs: []Hw_Vert, point: bool, fst: bool, tw, th: u32) {
  	}
  }
  
@@ -998,14 +1291,30 @@ index f11d981..2eeedde 100644
  // Queue a primitive of `kind` from the vertex queue.
  @(private)
  hw_draw :: proc(c: ^Ctx, kind: u64) {
-@@ -2388,7 +2558,13 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
+@@ -2388,7 +2662,29 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
  			hw.direct_splits += 1
  		}
  	}
 -	st := hw_state(c, kind, c.tme && !own_off && own_pixel(c, kind))
-+	if !core.vkc.interlock && hw.wblk_on != (Page_Set{}) {
-+		if b, ok := prim_box(c, kind); ok && prim_meets(c, b, c.zte, &hw.dirty_blk, &hw.wblk_on) {
-+			hw_split()
++	// Without pixel interlock a pass's fragments run in no order: a
++	// primitive that can write a pixel an earlier one of the pass wrote, or
++	// test one, comes in a new pass. Its blocks are checked first; where
++	// they meet the pass's, the shapes of the pass's primitives say whether
++	// a pixel can be shared (ov_clear).
++	ov_stats.prims += 1
++	shape: Ov_Shape
++	shape_ok: bool
++	if !core.vkc.interlock {
++		shape, shape_ok = ov_shape(&queue, kind, hw.scale)
++		if hw.wblk_on != (Page_Set{}) {
++			if b, ok := prim_box(c, kind); ok && prim_meets(c, b, c.zte, &hw.dirty_blk, &hw.wblk_on) {
++				if shape_ok && !ov_off && ov_clear(c, &shape) {
++					ov_stats.kept += 1
++				} else {
++					hw_split()
++					ov_stats.splits += 1
++				}
++			}
 +		}
 +	}
 +	st := hw_state(c, kind, core.vkc.interlock && c.tme && !own_off && own_pixel(c, kind))
@@ -1013,7 +1322,7 @@ index f11d981..2eeedde 100644
  	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key) || pages_hit(&hw.tex_read, hw.fb_pages) || pages_hit(&hw.tex_read, hw.z_pages)) {
  		hw_split()
  	}
-@@ -2438,7 +2614,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
+@@ -2438,7 +2734,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
  		if c.ztst != 2 && c.ztst != 3 {pages_mark(&hw.z_low, hw.z_pages)}
  		if c.zpsm == PSMZ32 {pages_mark(&hw.z_w32, hw.z_pages)}
  		zs := c.zmsk ? hw.zr_pages : hw.z_pages
@@ -1022,7 +1331,7 @@ index f11d981..2eeedde 100644
  	}
  	if hw.zpre {
  		st |= ZPRE
-@@ -2493,7 +2669,8 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
+@@ -2493,7 +2789,8 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
  		n = 6
  	}
  	if tex_dump_on && c.tme {tdump_uv(out[:n], c.fst)}
@@ -1032,7 +1341,14 @@ index f11d981..2eeedde 100644
  	if kind == 6 && hw.scale > 1 {sprite_snap(out[:n], c.tme && !c.tex.bilinear, c.fst, c.tex.w, c.tex.h)}
  	// The pages it writes: a later primitive whose texture shares a page with
  	// this state's buffers copies the ones written since their last copy.
-@@ -2507,6 +2684,14 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
+@@ -2501,12 +2798,21 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
+ 	// else the next primitive keeps the fast path.
+ 	dec_ok := c.tme && hw.dec_seq == hw.seq
+ 	if hw.dpend != (Page_Set{}) {direct_commit()}
++	if !core.vkc.interlock {ov_add(c, &shape, shape_ok)}
+ 	prim_write(c, out[:n])
+ 	if dec_ok && !hw.tex_meet {hw.dec_seq = hw.seq}
+ 	// 16 B at a time, volatile so it stays that (not a memmove call, whose
  	// wider loads straddle two stores and cannot be forwarded).
  	src, dst := ([^]#simd[4]u32)(lanes), ([^]#simd[4]u32)(&([^]Hw_Vert)(s.verts.ptr)[s.nverts])
  	for i in 0 ..< n * len(Hw_Lanes) {intrinsics.volatile_store(&dst[i], intrinsics.volatile_load(&src[i]))}
@@ -1047,7 +1363,7 @@ index f11d981..2eeedde 100644
  	s.nverts += n
  	hw.clip = {min(hw.clip[0], c.sx0), min(hw.clip[1], c.sy0), max(hw.clip[2], c.sx1), max(hw.clip[3], c.sy1)}
  }
-@@ -2564,16 +2749,38 @@ hw_frame :: proc(psm, fbp, fbw, dbx, dby: u32, w, h: int) {
+@@ -2564,16 +2870,38 @@ hw_frame :: proc(psm, fbp, fbw, dbx, dby: u32, w, h: int) {
  		if r == .ERROR_OUT_OF_DATE_KHR || r == .SUBOPTIMAL_KHR {swap_create()}
  	}
  	hw.shown = hw.cur
@@ -1089,7 +1405,7 @@ index f11d981..2eeedde 100644
  		oldLayout           = from,
  		newLayout           = to,
  		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-@@ -2581,7 +2788,7 @@ image_barrier :: proc(cmd: vk.CommandBuffer, img: vk.Image, from, to: vk.ImageLa
+@@ -2581,7 +2909,7 @@ image_barrier :: proc(cmd: vk.CommandBuffer, img: vk.Image, from, to: vk.ImageLa
  		image               = img,
  		subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
  	}
@@ -1098,7 +1414,7 @@ index f11d981..2eeedde 100644
  }
  
  @(private)
-@@ -2620,12 +2827,12 @@ hw_fsr_record :: proc(s: ^Slot, dst: vk.Image, ox, oy, dw, dh: i32) {
+@@ -2620,12 +2948,12 @@ hw_fsr_record :: proc(s: ^Slot, dst: vk.Image, ox, oy, dw, dh: i32) {
  	vk.CmdBindPipeline(cmd, .COMPUTE, hw.fsr)
  	vk.CmdPushConstants(cmd, hw.comp_layout, {.COMPUTE}, 0, size_of(pc), &pc)
  	vk.CmdDispatch(cmd, (u32(dw) + 7) / 8, (u32(dh) + 7) / 8, 1)
@@ -1113,7 +1429,7 @@ index f11d981..2eeedde 100644
  	region := vk.BufferImageCopy {
  		imageSubresource = {aspectMask = {.COLOR}, layerCount = 1},
  		imageOffset      = {ox, oy, 0},
-@@ -2693,24 +2900,32 @@ hw_screen :: proc() -> (px: []u32, w, h: int) {
+@@ -2693,24 +3021,32 @@ hw_screen :: proc() -> (px: []u32, w, h: int) {
  
  // ---------------------------------------------------------- save states
  
@@ -1153,13 +1469,25 @@ index f11d981..2eeedde 100644
  }
  
  @(private)
-@@ -2796,5 +3011,6 @@ hw_state_get :: proc(d: []u8, pos: ^int) {
+@@ -2796,5 +3132,6 @@ hw_state_get :: proc(d: []u8, pos: ^int) {
  	vk.CmdCopyBuffer(cmd, b.buf, hw.clut_cur.buf, 1, &r)
  	hw.barrier_due, hw.op_due = true, false
  	hw.clut_ok = false
 +	hw.rendered_blk = {}
  	pages_write({0, PAGES})
  }
+diff --git a/ps2/gs/gpu_wasi.odin b/ps2/gs/gpu_wasi.odin
+index b29f1b8..4573319 100644
+--- a/ps2/gs/gpu_wasi.odin
++++ b/ps2/gs/gpu_wasi.odin
+@@ -13,6 +13,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
+ 	return false
+ }
+ 
++hw_scale :: proc() -> u32 {panic("gs: no GPU GS on wasm")}
+ hw_screen :: proc() -> (px: []u32, w, h: int) {panic("gs: no GPU GS on wasm")}
+ hw_snap_save :: proc(id: int) {panic("gs: no GPU GS on wasm")}
+ hw_snap_load :: proc(id: int) {panic("gs: no GPU GS on wasm")}
 diff --git a/ps2/gs/mem.odin b/ps2/gs/mem.odin
 index 869960c..bfb458a 100644
 --- a/ps2/gs/mem.odin
@@ -1172,6 +1500,163 @@ index 869960c..bfb458a 100644
  	csm2 := tex0 & (1 << 55) != 0
  	csa := u32(tex0 >> 56) & 0x1f
  	n: u32 = (psm == PSMT8 || psm == PSMT8H) ? 256 : 16
+diff --git a/ps2/gs/overlap.odin b/ps2/gs/overlap.odin
+new file mode 100644
+index 0000000..ab03779
+--- /dev/null
++++ b/ps2/gs/overlap.odin
+@@ -0,0 +1,151 @@
++// Which primitives of a render pass can write the same pixel, for the GPU GS
++// without pixel interlock (gpu.odin, core.vkc.interlock false).
++//
++// With interlock a pixel's fragments run in primitive order. Without it the
++// fragments of one pass run in any order, so a primitive that may write a
++// pixel an earlier one of the pass wrote has to start a new pass (hw_draw).
++// Whole blocks say too much there: the two triangles of a quad, neighbours in
++// a strip and tiles side by side all share blocks along their common edge and
++// never a pixel, and a pass apiece for them is most of a frame's passes.
++//
++// A primitive is drawn as one or two triangles over a convex shape
++// (ov_shape). The rasterizer moves each vertex to its sub-pixel grid, the
++// same input to the same place and in order along each axis, and gives a
++// sample on an edge to one side of it by the edge's direction alone (the
++// top-left rule, as every desktop GPU draws). So two shapes share no sample
++// when, with each vertex anywhere within the grid's step of where it was
++// given, a line through an edge of one still has them on opposite sides
++// (ov_apart); vertices the two give at the same place stay on that line
++// together.
++package ps2_gs
++
++import "core:simd"
++
++// Shapes of one pass held to compare the next primitive with; a pass of more
++// falls back to the blocks.
++@(private)
++OV_CAP :: 128
++
++// The convex shape a primitive's triangles cover: its corners in order
++// around it, 3 or 4 of them, and their bounding box. rect: the box is the
++// shape.
++Ov_Shape :: struct {
++	p:      [4][2]f32,
++	lo, hi: [2]f32,
++	n:      u8,
++	rect:   bool,
++}
++
++// Counted since the start, for the host's stats lines: render passes begun
++// and primitives drawn by the GPU GS, and without pixel interlock the
++// primitives that met an earlier one's blocks: those that began a new pass
++// for it (splits) and those whose shape cleared them (kept).
++Ov_Stats :: struct {
++	passes, prims, splits, kept: u64,
++}
++ov_stats: Ov_Stats
++
++// The shape hw_draw's vertices give the primitive of `kind` in vertex queue
++// q at resolution scale `scale`: a triangle's own corners, a sprite's box
++// (its sides rounded up when upscaled, as sprite_snap moves them), a line's
++// one-pixel-wide quad across its minor axis, a point's pixel. False for a
++// coordinate that is not a number or far outside any buffer.
++ov_shape :: proc(q: ^[3]Vertex, kind: u64, scale: u32) -> (s: Ov_Shape, ok: bool) {
++	switch kind {
++	case 3, 4, 5:
++		s.p[0], s.p[1], s.p[2] = {q[0].x, q[0].y}, {q[1].x, q[1].y}, {q[2].x, q[2].y}
++		s.n = 3
++	case 6:
++		a, b := [2]f32{q[0].x, q[0].y}, [2]f32{q[1].x, q[1].y}
++		if scale > 1 && a.x != b.x && a.y != b.y {
++			a, b = {ceil_f32(a.x), ceil_f32(a.y)}, {ceil_f32(b.x), ceil_f32(b.y)}
++		}
++		s.p[0], s.p[1], s.p[2], s.p[3] = a, {b.x, a.y}, b, {a.x, b.y}
++		s.n, s.rect = 4, true
++	case 1, 2:
++		a, b := [2]f32{q[0].x, q[0].y}, [2]f32{q[1].x, q[1].y}
++		d := abs(b.x - a.x) >= abs(b.y - a.y) ? [2]f32{0, 1} : [2]f32{1, 0}
++		s.p[0], s.p[1], s.p[2], s.p[3] = a, b, b + d, a + d
++		s.n = 4
++	case 0:
++		a := [2]f32{floor_f32(q[0].x), floor_f32(q[0].y)}
++		s.p[0], s.p[1], s.p[2], s.p[3] = a, {a.x + 1, a.y}, a + 1, {a.x, a.y + 1}
++		s.n, s.rect = 4, true
++	case:
++		return {}, false
++	}
++	s.lo, s.hi = s.p[0], s.p[0]
++	for p in s.p[:s.n] {
++		// False for a NaN too: it compares false.
++		if !(abs(p.x) <= OV_FAR && abs(p.y) <= OV_FAR) {return {}, false}
++		s.lo = {min(s.lo.x, p.x), min(s.lo.y, p.y)}
++		s.hi = {max(s.hi.x, p.x), max(s.hi.y, p.y)}
++	}
++	return s, true
++}
++
++@(private)
++OV_FAR :: 1 << 16
++
++// A shape's box as ov_box_meets compares it: lo and -hi.
++ov_box :: #force_inline proc "contextless" (s: ^Ov_Shape) -> #simd[4]f32 {
++	return {s.lo.x, s.lo.y, -s.hi.x, -s.hi.y}
++}
++
++// Whether the boxes of a (ov_box) and b share more than an edge. A shape
++// covers no sample on its box's right or bottom side, and vertices keep their
++// order on the grid, so boxes that only touch share no sample.
++ov_box_meets :: #force_inline proc "contextless" (a: #simd[4]f32, b: ^Ov_Shape) -> bool {
++	lt := simd.lanes_lt(a, #simd[4]f32{b.hi.x, b.hi.y, -b.lo.x, -b.lo.y})
++	return simd.reduce_and(lt) != 0
++}
++
++// Which side of the line from a through b the point c is on, 1 or -1, with
++// each of the six coordinates anywhere within eps of its value; 0 when that
++// can change the side. The cross product of b - a and c - a moves by at most
++// 2 eps (|b - a| + |c - a|) + 8 eps^2 (the lengths as sums of both axes).
++@(private)
++ov_side :: #force_inline proc "contextless" (a, b, c: [2]f32, eps: f64) -> int {
++	ux, uy := f64(b.x) - f64(a.x), f64(b.y) - f64(a.y)
++	vx, vy := f64(c.x) - f64(a.x), f64(c.y) - f64(a.y)
++	cross := ux * vy - uy * vx
++	e := eps * (2.5 * (abs(ux) + abs(uy) + abs(vx) + abs(vy)) + 16 * eps)
++	return cross > e ? 1 : cross < -e ? -1 : 0
++}
++
++// Whether shapes a and b surely cover no sample in common, when the
++// rasterizer puts each vertex within eps (in the shapes' units) of where it
++// is given. True for boxes that at most touch; else see ov_parts.
++ov_apart :: proc(a, b: ^Ov_Shape, eps: f64) -> bool {
++	return !ov_box_meets(ov_box(a), b) || ov_parts(a, b, eps)
++}
++
++// ov_apart for shapes whose boxes meet: one of the two has an edge with the
++// rest of its own corners on one side of the edge's line, and every corner
++// of the other either on the far side or given at one of the edge's ends.
++// Two boxes that meet share samples.
++ov_parts :: proc(a, b: ^Ov_Shape, eps: f64) -> bool {
++	if a.rect && b.rect {return false}
++	return ov_edge_parts(a, b, eps) || ov_edge_parts(b, a, eps)
++}
++
++@(private)
++ov_edge_parts :: proc(x, y: ^Ov_Shape, eps: f64) -> bool {
++	n := int(x.n)
++	edges: for i in 0 ..< n {
++		p, q := x.p[i], x.p[(i + 1) % n]
++		if p == q {continue}
++		side := 0
++		for k in 2 ..< n {
++			s := ov_side(p, q, x.p[(i + k) % n], eps)
++			if s == 0 || side != 0 && s != side {continue edges}
++			side = s
++		}
++		for w in y.p[:y.n] {
++			if w == p || w == q {continue}
++			if ov_side(p, q, w, eps) != -side {continue edges}
++		}
++		return true
++	}
++	return false
++}
 diff --git a/ps2/gs/shaders/build.sh b/ps2/gs/shaders/build.sh
 index d0c2684..b0136bd 100755
 --- a/ps2/gs/shaders/build.sh
@@ -17546,7 +18031,7 @@ index 0000000..366faa2
 +	for time.tick_diff(time.tick_now(), last) > 0 {intrinsics.cpu_relax()}
 +}
 diff --git a/ps2/host/platform.odin b/ps2/host/platform.odin
-index 8d77fee..ee70308 100644
+index 8d77fee..e90bf34 100644
 --- a/ps2/host/platform.odin
 +++ b/ps2/host/platform.odin
 @@ -6,6 +6,7 @@ package ps2_host
@@ -17576,7 +18061,27 @@ index 8d77fee..ee70308 100644
  	core.state_serial = string(title) // the disc serial (or name) a state file must match
  	// Map Switch-style pads by position (south face button = cross), not label.
  	sdl.SetHint(sdl.HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0")
-@@ -167,15 +173,29 @@ platform_init :: proc(title: cstring) -> bool {
+@@ -149,11 +155,9 @@ platform_init :: proc(title: cstring) -> bool {
+ 	}
+ 	// SW=1, and every wasm build (which has no GPU GS): the software GS and
+ 	// SDL's renderer; otherwise the Vulkan GS at SCALE times the native
+-	// resolution (default 1 headless, 3 in a window).
++	// resolution (default 1 headless; in a window the GS picks: 3, less on
++	// an integrated GPU).
+ 	hw = gs.HW && core.env("SW") != "1"
+-	// BANDS=n: the software GS draws with n worker threads (default 1: on
+-	// the GS write path).
+-	if v, ok := strconv.parse_int(core.env("BANDS")); ok && !hw {gs.band_set(v)}
+ 	// HAZ=1: the software GS counts where a GPU consumer of its primitive
+ 	// stream would need barriers (gs/haz.odin), in the stats lines.
+ 	if !hw && core.env("HAZ") == "1" {gs.haz_set(true)}
+@@ -162,20 +166,40 @@ platform_init :: proc(title: cstring) -> bool {
+ 		vblog = {strconv.parse_int(lo) or_else 0, strconv.parse_int(hi) or_else 0}
+ 		vblog_hash = core.env("VBLOG_HASH") == "1"
+ 	}
+-	scale := core.headless ? 1 : 3
++	scale := core.headless ? 1 : 0 // 0: gs.hw_init picks
+ 	if v, ok := strconv.parse_int(core.env("SCALE")); ok && v >= 1 && v <= 8 {scale = v}
  	flags := sdl.WindowFlags{.RESIZABLE}
  	if hw && !core.headless {flags += {.VULKAN}}
  	if core.headless {flags += {.HIDDEN}}
@@ -17601,15 +18106,30 @@ index 8d77fee..ee70308 100644
 +			fmt.eprintln("SDL_CreateWindow:", sdl.GetError())
 +			return false
 +		}
-+		if _, has_bands := core.env_lookup("BANDS"); !has_bands {
-+			gs.band_set(clamp(os.get_processor_core_count(), 1, 4))
-+		}
 +	}
 +	if !hw {
++		// BANDS=n: the software GS draws with n worker threads; n <= 1 draws
++		// on the GS write path. Unset, a window takes up to 4 of the host's
++		// processors, whether the software GS was asked for (SW=1) or the
++		// Vulkan one could not start; a headless run stays on the write path.
++		if v, ok := strconv.parse_int(core.env("BANDS")); ok {
++			gs.band_set(v)
++		} else if gs.HW && !core.headless { // not wasm, which has no threads
++			gs.band_set(clamp(os.get_processor_core_count(), 1, 4))
++		}
  		// No flags when windowed: SDL takes an accelerated renderer first and
  		// falls back to software where none is (as psx/host's window does).
  		ren = sdl.CreateRenderer(win, -1, core.headless ? {.SOFTWARE} : {})
-@@ -276,6 +296,7 @@ quit :: proc(code: int) -> ! {
+@@ -190,7 +214,7 @@ platform_init :: proc(title: cstring) -> bool {
+ 		}
+ 	}
+ 	gs.snap_regions(core.snap_add_bytes)
+-	core.state_scale = hw ? scale : 1
++	core.state_scale = hw ? int(gs.hw_scale()) : 1
+ 	if hw {append(&core.snap_hooks, core.Snap_Hook{gs.hw_snap_save, gs.hw_snap_load, gs.hw_state_put, gs.hw_state_get})}
+ 	// PS_TEXTURE_DUMP=<dir>: write the textures draws sample (gs/texdump.odin).
+ 	if dir := core.env("TEXTURE_DUMP"); dir != "" && !gs.tex_dump_init(dir) {return false}
+@@ -276,6 +300,7 @@ quit :: proc(code: int) -> ! {
  	cpu.flat_print()
  	core.learn_report()
  	core.compat_report()
@@ -17617,7 +18137,7 @@ index 8d77fee..ee70308 100644
  	os.exit(code)
  }
  
-@@ -295,7 +316,17 @@ vblank_frame :: proc() {
+@@ -295,7 +320,17 @@ vblank_frame :: proc() {
  		if ev.type == .QUIT {quit(0)}
  		// Hotplug; also fires at startup for pads already plugged in.
  		core.input_event(ev)
@@ -17636,7 +18156,7 @@ index 8d77fee..ee70308 100644
  	}
  	// A compat probe's branch: emulated, and nothing else (probe.odin).
  	if probe_running() {
-@@ -321,6 +352,15 @@ vblank_frame :: proc() {
+@@ -321,6 +356,15 @@ vblank_frame :: proc() {
  	pt := cpu.prof_start()
  	w, h := gs.scanout()
  	shown = {w, h}
@@ -17652,7 +18172,7 @@ index 8d77fee..ee70308 100644
  	if w > 0 && h > 0 && !core.headless && !hw && !rerun {
  		// A screen scanout kept as it was is in the texture already, unless
  		// a frame since (a rerun) filled it without an upload.
-@@ -412,7 +452,9 @@ vblank_frame :: proc() {
+@@ -412,7 +456,9 @@ vblank_frame :: proc() {
  		core.audio_settle()
  		if late > length {last = now}
  	}
@@ -17663,7 +18183,39 @@ index 8d77fee..ee70308 100644
  	if stats || core.gamedata.on {stats_pace += time.tick_since(now)}
  }
  
-@@ -653,6 +695,7 @@ rbtest_frame :: proc() {
+@@ -477,6 +523,7 @@ print_stats :: proc() {
+ 	@(static) audio_samples0: int
+ 	@(static) haz0: type_of(gs.band_stats)
+ 	@(static) xfer0: type_of(gs.xfer_stats)
++	@(static) ov0: gs.Ov_Stats
+ 	@(static) fault0, patch0: u64
+ 	@(static) bidle0: [gs.BAND_MAX + 1]gs.Band_Idle
+ 	bidle: [gs.BAND_MAX + 1]gs.Band_Idle
+@@ -528,6 +575,15 @@ print_stats :: proc() {
+ 				f64(xs.px24 - xfer0.px24) / f64(STATS_FRAMES),
+ 				f64(xs.px - xfer0.px) / f64(STATS_FRAMES))
+ 		}
++		// The GPU GS's render passes and, without pixel interlock, the
++		// primitives that began one for sharing blocks with an earlier
++		// primitive, or were kept in theirs by their shapes (gs/overlap.odin).
++		if ov := gs.ov_stats; ov.prims != ov0.prims {
++			per := 1 / f64(STATS_FRAMES)
++			fmt.eprintfln("stats: gpu/frame  passes %.1f  prims %.1f  overlap splits %.1f  kept %.1f",
++				f64(ov.passes - ov0.passes) * per, f64(ov.prims - ov0.prims) * per,
++				f64(ov.splits - ov0.splits) * per, f64(ov.kept - ov0.kept) * per)
++		}
+ 		// Fastmem loads that faulted off the window (core/fastmem.odin): a site's
+ 		// first, which patches it, or each one once the thunk room is full.
+ 		if f := core.fastmem_faults; f != fault0 {
+@@ -546,6 +602,7 @@ print_stats :: proc() {
+ 	bidle0 = bidle
+ 	haz0 = gs.band_stats
+ 	xfer0 = gs.xfer_stats
++	ov0 = gs.ov_stats
+ 	fault0, patch0 = core.fastmem_faults, core.fastmem_patched
+ 	t0, cyc0, idle0, spin0, tsc0, prof0 = now, cpu.state.cycles, kernel.idle_cycles, cpu.spin_cycles, tsc, cpu.prof
+ 	top0, pace0, rb0 = cpu.prof_top, stats_pace, rb
+@@ -653,6 +710,7 @@ rbtest_frame :: proc() {
  // A headless run reads no other picture.
  @(private)
  readout_due :: proc() -> bool {
@@ -17671,7 +18223,7 @@ index 8d77fee..ee70308 100644
  	if next_shot < len(shots) && shots[next_shot] == vblank {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) == core.frames) || core.compat_sample_due(u64(vblank))
  }
-@@ -662,6 +705,7 @@ readout_due :: proc() -> bool {
+@@ -662,6 +720,7 @@ readout_due :: proc() -> bool {
  // game that fills its buffers over several frames has them full when read.
  @(private)
  draw_due :: proc() -> bool {
@@ -17679,7 +18231,7 @@ index 8d77fee..ee70308 100644
  	if next_shot < len(shots) && shots[next_shot] - vblank <= SHOT_WARMUP {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) + SHOT_WARMUP >= core.frames) ||
  		core.compat_sample_near(u64(vblank), SHOT_WARMUP)
-@@ -716,6 +760,53 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
+@@ -716,6 +775,53 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
  	fmt.eprintln("video: wrote", path)
  }
  
@@ -17775,8 +18327,53 @@ index ec0ae91..884bd78 100644
  	case 75: // sceCdMmode(media): 1. The media only gates disk type checks, none made here
  		return 1, true
  	case 78: // sceCdPOffCallback(func, addr): the previous func
+diff --git a/tests/core/audio.odin b/tests/core/audio.odin
+index 4533772..d837ef3 100644
+--- a/tests/core/audio.odin
++++ b/tests/core/audio.odin
+@@ -104,6 +104,40 @@ test_audio_step :: proc() {
+ 	if speed.value != 1 {
+ 		audio_fail("host speed %.5f after recovery, want 1", speed.value)
+ 	}
++	// A host that stays slow with uneven windows, 52 then 46 frames a second
++	// in turn: each window is averaged with the one before it, so the speed
++	// settles on one value, where each window's own would step it every time.
++	speed = core.Audio_Speed{value = 1}
++	both := 2 / (60.0 / 52 + 60.0 / 46)
++	for w in 0 ..< 12 {
++		got: f64
++		for _ in 0 ..< 4 {
++			got = core.audio_speed_update(&speed, 1.0 / 60, w % 2 == 0 ? 1.0 / 52 : 1.0 / 46)
++		}
++		if w >= 2 && abs(speed.value - both) > 1e-9 {
++			audio_fail("host speed %.5f in window %d of alternating slow windows, want %.5f", speed.value, w, both)
++		}
++		if w >= 2 && abs(got - both) > 1e-9 {
++			audio_fail("returned speed %.5f in window %d of alternating slow windows, want %.5f", got, w, both)
++		}
++	}
++	// Uneven frame times on a slow host: the sound each frame is stretched to
++	// (a frame's length over the speed returned for it) keeps up with the
++	// time the host took, within the queue's latency, however long it runs.
++	speed = core.Audio_Speed{value = 1}
++	seed := u32(12345)
++	real, heard, worst: f64
++	for _ in 0 ..< 60 * 120 {
++		seed = seed * 1664525 + 1013904223
++		fps := 44 + 14 * f64(seed >> 8) / f64(1 << 24)
++		elapsed := 1 / fps
++		real += elapsed
++		heard += (1.0 / 60) / core.audio_speed_update(&speed, 1.0 / 60, elapsed)
++		worst = max(worst, abs(real - heard))
++	}
++	if worst > 0.025 {
++		audio_fail("stretched sound %.1f ms off the host's time on uneven slow frames, want under 25", worst * 1000)
++	}
+ 	if !core.audio_queue_can_accept(.Paced, TARGET + RATE / 30, TARGET, RATE) {
+ 		audio_fail("paced queue rejected a transient two-field burst")
+ 	}
 diff --git a/tests/gs_hw/main.odin b/tests/gs_hw/main.odin
-index 0d9e034..3a62acc 100644
+index 0d9e034..efab215 100644
 --- a/tests/gs_hw/main.odin
 +++ b/tests/gs_hw/main.odin
 @@ -95,6 +95,7 @@ import "core:fmt"
@@ -17795,7 +18392,211 @@ index 0d9e034..3a62acc 100644
  	{"box region", box_region},
  	{"box region repeat", box_region_rep},
  	{"box region fix", box_region_fix},
-@@ -1056,6 +1058,30 @@ box_repeat :: proc() {
+@@ -185,6 +187,11 @@ CASES := [?]Case {
+ 	{"blend stack", blend_stack},
+ 	{"blend stack 16", blend_stack16},
+ 	{"zfb same bits", zfb_same_bits},
++	{"overlap tiles", ov_tiles},
++	{"overlap strips", ov_strips},
++	{"overlap fan", ov_fan},
++	{"overlap depth", ov_depth},
++	{"overlap other buffer", ov_other},
+ 	{"own pixel", own_pixel},
+ 	{"own pixel t4hh", own_t4hh},
+ 	{"own pixel t8h", own_t8h},
+@@ -602,6 +609,191 @@ zfb_same_bits :: proc() {
+ 	}
+ }
+ 
++// Without pixel interlock the fragments of a pass run in no order, so a pass
++// holds no two primitives that can write one pixel: a primitive that shares
++// blocks with an earlier one of its pass stays in it only when their shapes
++// share no sample (gs/overlap.odin). The overlap cases blend or test depth,
++// so a pixel two primitives of one pass wrote ends another colour than the
++// software GS's; overlap_count has each one's count of primitives kept in
++// their pass and of those that began a new one.
++//
++// Three layers of blended sprites side by side, OV_TX by OV_TY of them, the
++// second layer a few pixels off the first and the third back on it: a tile
++// shares blocks with its neighbours and no pixel, and the first tile of a
++// later layer covers pixels of the layer before.
++@(private = "file")
++OV_TX, OV_TY, OV_TILE :: 7, 6, 30
++@(private = "file")
++OV_TILES :: OV_TX * OV_TY
++
++@(private = "file")
++ov_tiles :: proc() {
++	picture(0, 4, W, 256)
++	setup(4 << 16, 0x100 | ZMSK, 0, 0, 0)
++	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
++	ov_tile_layer(0, 3, 5, 6 | 1 << 6) // PRIM: SPRITE, ABE
++	ov_tile_layer(1, 10, 9, 6 | 1 << 6)
++	ov_tile_layer(2, 3, 5, 6 | 1 << 6)
++	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
++}
++
++// Layer l of the tiles, from (x0, y0), each tile a colour of its own at depth
++// z[0] or z[1] in turn.
++@(private = "file")
++ov_tile_layer :: proc(l, x0, y0, prim: u64, z: [2]u64 = {}) {
++	for i in u64(0) ..< OV_TILES {
++		x, y := x0 + i % OV_TX * OV_TILE, y0 + i / OV_TX * OV_TILE
++		gs.gs_write(0x00, prim)
++		gs.gs_write(0x01, 0x40 << 24 | (l * OV_TILES + i + 1) * 0x050709 & 0xffffff)
++		gs.gs_write(0x05, x << 4 | (y << 4) << 16 | z[i & 1] << 32) // XYZ2
++		gs.gs_write(0x05, (x + OV_TILE) << 4 | ((y + OV_TILE) << 4) << 16 | z[i & 1] << 32)
++	}
++}
++
++// Two blended triangle strips, the second over part of the first. A strip's
++// triangles share an edge each with the next and no pixel; its vertices
++// between the ends lie off whole pixels.
++@(private = "file")
++OV_STRIP :: 14
++
++@(private = "file")
++ov_strips :: proc() {
++	picture(0, 4, W, 256)
++	setup(4 << 16, 0x100 | ZMSK, 0, 0, 0)
++	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
++	ov_strip(16, 24, 0x40e0a020)
++	ov_strip(28, 40, 0x402060c0)
++	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
++}
++
++// A strip of OV_STRIP triangles in one colour, a band 40 pixels high from
++// (x0, y0): the band's sides lie on whole pixels, as the software GS and
++// every layer of the GPU's then cover the same ones.
++@(private = "file")
++ov_strip :: proc(x0, y0, rgba: u64) {
++	gs.gs_write(0x00, 4 | 1 << 6) // PRIM: TRISTRIP, ABE
++	gs.gs_write(0x01, rgba)
++	for k in u64(0) ..< OV_STRIP + 2 {
++		j := k / 2
++		x16 := (x0 + 12 * j) << 4
++		if j > 0 && j < OV_STRIP / 2 {x16 += (5 * k + 3) % 16}
++		gs.gs_write(0x05, x16 | ((y0 + 40 * (k & 1)) << 4) << 16) // XYZ2
++	}
++}
++
++// A blended triangle fan around the middle of a square, a turn and a half:
++// each triangle shares an edge with the next and no pixel, until the second
++// turn draws over the first.
++@(private = "file")
++OV_FAN :: 14
++
++@(private = "file")
++ov_fan :: proc() {
++	// The square's rim in sixteenths of a pixel, from the middle of its top
++	// side and around: the fan starts and ends on whole pixels.
++	rim := [?][2]u64 {
++		{64 << 4, 16 << 4},
++		{90 << 4 | 5, 16 << 4},
++		{112 << 4, 16 << 4},
++		{112 << 4, 50 << 4 | 7},
++		{112 << 4, 112 << 4},
++		{64 << 4, 112 << 4},
++		{16 << 4, 112 << 4},
++		{16 << 4, 70 << 4 | 3},
++		{16 << 4, 16 << 4},
++	}
++	picture(0, 4, W, 256)
++	setup(4 << 16, 0x100 | ZMSK, 0, 0, 0)
++	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
++	gs.gs_write(0x00, 5 | 1 << 6) // PRIM: TRIFAN, ABE
++	gs.gs_write(0x01, 0x4030c090)
++	gs.gs_write(0x05, 64 << 4 | (64 << 4) << 16) // XYZ2: the middle
++	for k in 0 ..= OV_FAN {
++		v := rim[k % len(rim)]
++		gs.gs_write(0x05, v.x | v.y << 16)
++	}
++	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
++}
++
++// Two layers of the tiles with depth tested and written, in a depth buffer
++// off the frame's pages: a pixel's depth word is its own as its colour is,
++// so the tiles of a layer still share no word.
++@(private = "file")
++ov_depth :: proc() {
++	picture(0, 4, W, H, PSMZ32, salt = 405)
++	picture(64 * 32, 4, W, 256, 0, 406)
++	setup(64 | 4 << 16, 0, ZTE_GEQ, 0, 0)
++	ov_tile_layer(0, 3, 5, 6, {0x30000000, 0xc0000000}) // PRIM: SPRITE
++	ov_tile_layer(1, 10, 9, 6, {0x80000000, 0x50000000})
++}
++
++// Blended sprites in turn on a PSMCT32 frame and on a PSMCT16 one at the
++// same pages: the two frames lay their pixels out apart, so shapes on one
++// say nothing of the other's words and every change of frame is a new pass.
++@(private = "file")
++OV_OTHER :: 4
++
++@(private = "file")
++ov_other :: proc() {
++	picture(0, 4, W, 256)
++	setup(4 << 16, 0x100 | ZMSK, 0, 0, 0)
++	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
++	for k in u64(0) ..< OV_OTHER {
++		gs.gs_write(0x4c, 4 << 16) // FRAME_1: PSMCT32
++		ov_sprite(8 * k, 4 * k, 40 + 8 * k, 36 + 4 * k, 0x40 << 24 | (k + 1) * 0x0a1b2c & 0xffffff)
++		gs.gs_write(0x4c, 4 << 16 | PSMCT16 << 24)
++		ov_sprite(100 + 8 * k, 4 * k, 140 + 8 * k, 36 + 4 * k, 0x40 << 24 | (k + 9) * 0x0a1b2c & 0xffffff)
++	}
++	gs.gs_write(0x4c, 4 << 16)
++	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
++}
++
++// A blended sprite, (x0, y0) to (x1, y1).
++@(private = "file")
++ov_sprite :: proc(x0, y0, x1, y1, rgba: u64) {
++	gs.gs_write(0x00, 6 | 1 << 6) // PRIM: SPRITE, ABE
++	gs.gs_write(0x01, rgba)
++	gs.gs_write(0x05, x0 << 4 | (y0 << 4) << 16) // XYZ2
++	gs.gs_write(0x05, x1 << 4 | (y1 << 4) << 16)
++}
++
++// One layer of the tiles with depth written to the frame's own pages, as
++// PSMZ32 under a PSMCT32 frame: a pixel's depth is a word of another pixel's
++// colour, so tiles that share no pixel share words. Not compared with the
++// software GS (one sprite's own pixels share words too, written in its own
++// order): overlap_count has the shapes keep none of them in a pass.
++@(private = "file")
++ov_zfb :: proc() {
++	picture(0, 4, W, 256)
++	setup(4 << 16, 0, ZTE_ALWAYS, 0, 0)
++	ov_tile_layer(0, 3, 5, 6, {0x1234, 0x5678}) // PRIM: SPRITE
++}
++
++// An overlap case's counts without pixel interlock: of its primitives that
++// share blocks with an earlier one of their pass, `kept` stay in it by their
++// shapes and `splits` begin a new pass (splits < 0: as many as with the
++// shapes left out). With the shapes left out none is kept, and where the
++// shapes keep some, more passes begin.
++@(private = "file")
++overlap_count :: proc(scale: u32, name: string, draw: proc(), splits: int, kept: u64) {
++	count :: proc(draw: proc(), off: bool) -> gs.Ov_Stats {
++		was := gs.probe_hw_overlap_off(off)
++		a := gs.probe_hw_overlap()
++		draw()
++		b := gs.probe_hw_overlap()
++		gs.probe_hw_overlap_off(was)
++		return {b.passes - a.passes, b.prims - a.prims, b.splits - a.splits, b.kept - a.kept}
++	}
++	on := count(draw, false)
++	off := count(draw, true)
++	if on.kept != kept || splits >= 0 && on.splits != u64(splits) {
++		fail("FAIL gs_hw scale %d, %s: %d primitives kept in their pass, %d began one, want %d and %d", scale, name, on.kept, on.splits, kept, splits)
++	}
++	if off.kept != 0 || off.splits < on.splits || kept > 0 && off.splits == on.splits || splits < 0 && (off.splits != on.splits || on.splits == 0) {
++		fail("FAIL gs_hw scale %d, %s: with the shapes left out %d primitives kept, %d began a pass (%d with the shapes)", scale, name, off.kept, off.splits, on.splits)
++	}
++}
++
+ // Each pass's copy must see the colour the sprite before it just wrote:
+ // a texture read straight from local memory, or from a copy that missed
+ // the sprite's pages, does not.
+@@ -1056,6 +1248,30 @@ box_repeat :: proc() {
  	}
  }
  
@@ -17826,7 +18627,7 @@ index 0d9e034..3a62acc 100644
  // Region clamp to rows 0..31. Texture rows 100.5..132.5, all clamped to row
  // 31, which the fill writes just before: no texel of the vertices' box.
  @(private = "file")
-@@ -1815,30 +1841,32 @@ child :: proc(scale: u32, gst: bool) -> ! {
+@@ -1815,30 +2031,43 @@ child :: proc(scale: u32, gst: bool) -> ! {
  	dec_fresh(scale)
  	snap_pages(scale)
  	direct_reads(scale)
@@ -17854,6 +18655,17 @@ index 0d9e034..3a62acc 100644
 -	own_vs_snap(scale, "own pixel cut", own_cut)
 -	// Sprite half: the tiles on the left column or top row (9 of 25).
 -	own_copied(scale, "own pixel sprite half", own_sprite_half, OWN_PASSES * 9, OWN_PRIMS / 2)
++	if !core.vkc.interlock {
++		// Tiles: each layer's first tile begins a pass (the first layer's has
++		// none before it), every other tile stays in it. Strips and fan: the
++		// first triangle over an earlier one begins a pass.
++		overlap_count(scale, "overlap tiles", ov_tiles, 2, 3 * OV_TILES - 3)
++		overlap_count(scale, "overlap strips", ov_strips, 1, 2 * OV_STRIP - 2)
++		overlap_count(scale, "overlap fan", ov_fan, 1, OV_FAN - 2)
++		overlap_count(scale, "overlap depth", ov_depth, 1, 2 * OV_TILES - 2)
++		overlap_count(scale, "overlap other buffer", ov_other, -1, 0)
++		overlap_count(scale, "overlap depth on frame", ov_zfb, -1, 0)
++	}
 +	if core.vkc.interlock {
 +		snap_hoists(scale)
 +		zpre_count(scale, "zpre always", zpre_always, 0)
@@ -17883,3 +18695,306 @@ index 0d9e034..3a62acc 100644
  	os.exit(failed != 0 ? 1 : 0)
  }
  
+diff --git a/tests/gs_overlap/main.odin b/tests/gs_overlap/main.odin
+new file mode 100644
+index 0000000..576bbe7
+--- /dev/null
++++ b/tests/gs_overlap/main.odin
+@@ -0,0 +1,297 @@
++// gs.ov_apart against a rasterizer: pairs of primitive shapes (gs.ov_shape)
++// that ov_apart calls apart must cover no sample in common when drawn as the
++// GPU GS draws them, at every resolution scale and sub-pixel grid.
++//
++// The rasterizer here places each vertex as prim.vert does (GS pixel p at
++// host pixel p * scale + 0.5, in f32), moves it to a grid of 4 or 8
++// sub-pixel bits, rounding or truncating, and covers the samples a triangle
++// holds by the top-left rule, in whole numbers. A shape is drawn as hw_draw
++// draws it: a triangle, or the two triangles of a sprite's, line's or
++// point's quad.
++//
++// The pairs come as the GS sends them: triangle strips and fans (neighbours
++// share an edge, the next but one a corner), quads of two triangles, tiles of
++// sprites side by side and over one another, glyph rows, and loose
++// triangles, lines and points, on the GS's 1/16 pixel grid and off it. Thin
++// and tiny triangles are among them. Pairs that share an edge or tile a row
++// must mostly come out apart, or the test has stopped meaning anything.
++package main
++
++import "core:fmt"
++import "core:os"
++import "ps:ps2/gs"
++
++@(private = "file")
++seed: u64 = 0x9e3779b97f4a7c15
++
++@(private = "file")
++rnd :: proc(n: int) -> int {
++	seed = seed * 6364136223846793005 + 1442695040888963407
++	return int((seed >> 33) % u64(n))
++}
++
++// A coordinate within `span` pixels: on the 1/16 grid, or anywhere.
++@(private = "file")
++coord :: proc(span: int, loose: bool) -> f32 {
++	if loose {return f32(rnd(span << 12)) / 4096}
++	return f32(rnd(span * 16)) / 16
++}
++
++@(private = "file")
++Tri :: [3][2]i64
++
++// The triangles hw_draw draws for a shape, their corners on the sub-pixel
++// grid of `bits` bits at `scale`, rounded to it or cut down to it.
++@(private = "file")
++tris :: proc(s: ^gs.Ov_Shape, scale: u32, bits: uint, round: bool) -> (t: [2]Tri, n: int) {
++	place :: proc(p: [2]f32, scale: u32, bits: uint, round: bool) -> [2]i64 {
++		h := [2]f32{p.x * f32(scale) + 0.5, p.y * f32(scale) + 0.5}
++		g := [2]f64{f64(h.x) * f64(u64(1) << bits), f64(h.y) * f64(u64(1) << bits)}
++		if round {g += 0.5}
++		x, y := i64(g.x), i64(g.y)
++		if f64(x) > g.x {x -= 1}
++		if f64(y) > g.y {y -= 1}
++		return {x, y}
++	}
++	c: [4][2]i64
++	for i in 0 ..< int(s.n) {c[i] = place(s.p[i], scale, bits, round)}
++	if s.n == 3 {
++		t[0] = {c[0], c[1], c[2]}
++		return t, 1
++	}
++	// A sprite's and a point's quad is cut from corner 1 to 3 (ba to ab), a
++	// line's from 0 to 2 (a to b2).
++	if s.rect {
++		t[0], t[1] = {c[0], c[1], c[3]}, {c[1], c[2], c[3]}
++	} else {
++		t[0], t[1] = {c[0], c[1], c[2]}, {c[0], c[2], c[3]}
++	}
++	return t, 2
++}
++
++// Whether the sample at grid point p is the triangle's by the top-left rule:
++// inside, or on an edge that is a left edge or a top one. That is p moved
++// right by less than anything, then down by less than that, strictly inside.
++@(private = "file")
++covers :: proc(t: ^Tri, p: [2]i64) -> bool {
++	area := (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x)
++	if area == 0 {return false}
++	for i in 0 ..< 3 {
++		a, b := t[i], t[(i + 1) % 3]
++		e := (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
++		if e == 0 {e = -(b.y - a.y)}
++		if e == 0 {e = b.x - a.x}
++		if (e > 0) != (area > 0) {return false}
++	}
++	return true
++}
++
++// Whether shapes a and b cover a sample in common when rasterized.
++@(private = "file")
++shared :: proc(a, b: ^gs.Ov_Shape, scale: u32, bits: uint, round: bool) -> bool {
++	ta, na := tris(a, scale, bits, round)
++	tb, nb := tris(b, scale, bits, round)
++	lo, hi := [2]i64{max(i64), max(i64)}, [2]i64{min(i64), min(i64)}
++	for &t in ta[:na] {
++		for c in t {lo, hi = {min(lo.x, c.x), min(lo.y, c.y)}, {max(hi.x, c.x), max(hi.y, c.y)}}
++	}
++	lo2, hi2 := [2]i64{max(i64), max(i64)}, [2]i64{min(i64), min(i64)}
++	for &t in tb[:nb] {
++		for c in t {lo2, hi2 = {min(lo2.x, c.x), min(lo2.y, c.y)}, {max(hi2.x, c.x), max(hi2.y, c.y)}}
++	}
++	lo, hi = {max(lo.x, lo2.x), max(lo.y, lo2.y)}, {min(hi.x, hi2.x), min(hi.y, hi2.y)}
++	one := i64(1) << bits
++	// Sample centres: host pixel X's is at X + 0.5.
++	for y := (lo.y >> bits) - 1; y <= (hi.y >> bits) + 1; y += 1 {
++		for x := (lo.x >> bits) - 1; x <= (hi.x >> bits) + 1; x += 1 {
++			p := [2]i64{x * one + one / 2, y * one + one / 2}
++			in_a, in_b := false, false
++			for &t in ta[:na] {in_a ||= covers(&t, p)}
++			if !in_a {continue}
++			for &t in tb[:nb] {in_b ||= covers(&t, p)}
++			if in_b {return true}
++		}
++	}
++	return false
++}
++
++@(private = "file")
++shape :: proc(kind: u64, p: [][2]f32, scale: u32) -> (s: gs.Ov_Shape, ok: bool) {
++	q: [3]gs.Vertex
++	for v, i in p {q[i].x, q[i].y = v.x, v.y}
++	return gs.ov_shape(&q, kind, scale)
++}
++
++@(private = "file")
++Family :: enum {
++	Strip_Edge, // neighbours in a triangle strip or fan
++	Strip_Corner, // the next but one
++	Quad, // the two triangles of a four-cornered quad
++	Tiles, // sprites side by side
++	Sprites, // sprites anywhere near
++	Loose, // triangles, sprites, lines and points anywhere near
++	Thin, // triangles and their neighbours across a long thin one
++	Sliver, // two triangles on one edge, their third corners a hair off its line
++}
++
++@(private = "file")
++counts: [Family]struct {
++	pairs, apart, free: int, // free: no sample in common, by the rasterizer
++}
++
++@(private = "file")
++failed := 0
++
++@(private = "file")
++check :: proc(f: Family, a, b: ^gs.Ov_Shape, scale: u32) {
++	apart: [2]bool
++	for bits, i in ([2]uint{4, 8}) {
++		eps := (1 / f64(u64(1) << bits) + 1.0 / 256) / f64(scale)
++		apart[i] = gs.ov_apart(a, b, eps)
++		if gs.ov_apart(b, a, eps) != apart[i] {
++			fmt.eprintfln("FAIL gs_overlap: %v scale %d bits %d: apart one way round only: %v %v", f, scale, bits, a^, b^)
++			failed += 1
++		}
++		for round in ([2]bool{false, true}) {
++			hit := shared(a, b, scale, bits, round)
++			if apart[i] && hit {
++				fmt.eprintfln("FAIL gs_overlap: %v scale %d bits %d round %v: apart, and a sample in common: %v %v", f, scale, bits, round, a^, b^)
++				failed += 1
++			}
++			if i == 1 && !round {
++				counts[f].pairs += 1
++				if apart[i] {counts[f].apart += 1}
++				if !hit {counts[f].free += 1}
++			}
++		}
++	}
++	if failed > 20 {os.exit(1)}
++}
++
++main :: proc() {
++	N :: 6000
++	for scale in u32(1) ..= 4 {
++		for round in 0 ..< N {
++			loose := round % 5 == 4
++			// A strip or fan of 6 triangles over 8 corners.
++			pts: [8][2]f32
++			fan := rnd(3) == 0
++			for &p, i in pts {
++				span := round % 3 == 0 ? 3 : 24
++				if fan {
++					p = {coord(span, loose), coord(span, loose)}
++				} else {
++					// A strip runs right, its corners up and down in turn.
++					p = {f32(i) * f32(span) / 8 + coord(max(span / 4, 1), loose), coord(span, loose) / 2 + (i % 2 == 0 ? 0 : f32(span) / 2)}
++				}
++			}
++			strip: [6]gs.Ov_Shape
++			for &s, i in strip {
++				if fan {
++					s, _ = shape(5, {pts[0], pts[i + 1], pts[i + 2]}, scale)
++				} else {
++					s, _ = shape(4, {pts[i], pts[i + 1], pts[i + 2]}, scale)
++				}
++			}
++			for i in 0 ..< 5 {check(.Strip_Edge, &strip[i], &strip[i + 1], scale)}
++			for i in 0 ..< 4 {check(.Strip_Corner, &strip[i], &strip[i + 2], scale)}
++			for i in 0 ..< 3 {check(.Strip_Corner, &strip[i], &strip[i + 3], scale)}
++
++			// A quad as two triangles over its diagonal.
++			a := [2]f32{coord(16, loose), coord(16, loose)}
++			w, h := coord(12, loose) + 0.0625, coord(12, loose) + 0.0625
++			skew := coord(4, loose) - 2
++			qd := [4][2]f32{a, {a.x + w, a.y + skew}, {a.x + w, a.y + h + skew}, {a.x, a.y + h}}
++			q0, _ := shape(3, {qd[0], qd[1], qd[2]}, scale)
++			q1, _ := shape(3, {qd[0], qd[2], qd[3]}, scale)
++			check(.Quad, &q0, &q1, scale)
++
++			// Sprites in a row, each starting where the last ends, of their
++			// own heights; then sprites anywhere.
++			x := coord(4, loose)
++			row: [4]gs.Ov_Shape
++			for &s in row {
++				y, ww, hh := coord(4, loose), coord(6, loose) + 0.0625, coord(6, loose) + 0.0625
++				s, _ = shape(6, {{x, y}, {x + ww, y + hh}}, scale)
++				x += ww
++			}
++			for i in 0 ..< 3 {check(.Tiles, &row[i], &row[i + 1], scale)}
++			check(.Tiles, &row[0], &row[2], scale)
++			for _ in 0 ..< 2 {
++				s0, _ := shape(6, {{coord(12, loose), coord(12, loose)}, {coord(12, loose), coord(12, loose)}}, scale)
++				s1, _ := shape(6, {{coord(12, loose), coord(12, loose)}, {coord(12, loose), coord(12, loose)}}, scale)
++				check(.Sprites, &s0, &s1, scale)
++			}
++
++			// Anything near anything.
++			any :: proc(scale: u32, loose: bool) -> gs.Ov_Shape {
++				span := 2 + rnd(10)
++				p := [3][2]f32{{coord(span, loose), coord(span, loose)}, {coord(span, loose), coord(span, loose)}, {coord(span, loose), coord(span, loose)}}
++				kinds := [6]u64{3, 3, 3, 6, 1, 0}
++				kind := kinds[rnd(6)]
++				s, _ := shape(kind, p[:kind == 3 ? 3 : kind == 0 ? 1 : 2], scale)
++				return s
++			}
++			for _ in 0 ..< 4 {
++				s0, s1 := any(scale, loose), any(scale, loose)
++				check(.Loose, &s0, &s1, scale)
++			}
++
++			// A long thin triangle between two others that share its long
++			// sides: under a pixel across, down to nothing.
++			base := [2]f32{coord(4, loose), coord(4, loose)}
++			far := [2]f32{base.x + 8 + coord(8, loose), base.y + coord(2, loose)}
++			near := [2]f32{base.x + f32(rnd(9)) / 16, base.y + f32(rnd(9)) / 16}
++			up, down := [2]f32{base.x + coord(8, loose), base.y - coord(6, loose) - 1}, [2]f32{base.x + coord(8, loose), base.y + coord(6, loose) + 2}
++			thin, _ := shape(3, {base, far, near}, scale)
++			above, _ := shape(3, {base, far, up}, scale)
++			below, _ := shape(3, {near, far, down}, scale)
++			check(.Thin, &thin, &above, scale)
++			check(.Thin, &thin, &below, scale)
++			check(.Thin, &above, &below, scale)
++
++			// Two triangles on one edge whose third corners lie within a
++			// fraction of a pixel of the edge's line, on either side of it or
++			// the same: where the grid takes a corner can change its side.
++			e0, e1 := [2]f32{coord(8, true), coord(8, true)}, [2]f32{coord(8, true), coord(8, true)}
++			off :: proc(e0, e1: [2]f32) -> [2]f32 {
++				t := f32(rnd(2048)) / 1024 - 0.5
++				offs := [4]f32{0.02, 0.06, 0.2, 1}
++				d := (f32(rnd(2049)) / 1024 - 1) * offs[rnd(4)]
++				nx, ny := -(e1.y - e0.y), e1.x - e0.x
++				l := max(abs(nx) + abs(ny), 0.001)
++				return {e0.x + (e1.x - e0.x) * t + nx / l * d, e0.y + (e1.y - e0.y) * t + ny / l * d}
++			}
++			for _ in 0 ..< 4 {
++				s0, _ := shape(3, {e0, e1, off(e0, e1)}, scale)
++				s1, _ := shape(3, {e1, e0, off(e0, e1)}, scale)
++				check(.Sliver, &s0, &s1, scale)
++			}
++		}
++	}
++	// A shape of a coordinate that is no number, or far off, has no shape.
++	bad := [3][2]f32{{1, 2}, {3, 0h7fc00000}, {5, 6}}
++	if _, ok := shape(3, bad[:], 1); ok {
++		fmt.eprintln("FAIL gs_overlap: a shape for a NaN corner")
++		failed += 1
++	}
++	bad[1] = {3, 1e9}
++	if _, ok := shape(3, bad[:], 1); ok {
++		fmt.eprintln("FAIL gs_overlap: a shape for a corner far off")
++		failed += 1
++	}
++	for c, f in counts {
++		fmt.printfln("gs_overlap %v: %d pairs, %d with no sample in common, %d called apart", f, c.pairs, c.free, c.apart)
++	}
++	// What the shapes are for: a strip's neighbours, a quad's halves and
++	// tiles in a row share no sample and must nearly all be called apart.
++	for f in ([3]Family{.Strip_Edge, .Quad, .Tiles}) {
++		c := counts[f]
++		if c.apart * 10 < c.free * 9 {
++			fmt.eprintfln("FAIL gs_overlap: %v: %d of %d pairs with no sample in common called apart", f, c.apart, c.free)
++			failed += 1
++		}
++	}
++	if failed != 0 {os.exit(1)}
++	fmt.println("ok gs_overlap")
++}

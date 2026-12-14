@@ -26,7 +26,7 @@ EXPECTED_SERIAL :: "SCUS-97167"
 EXPECTED_BOOT :: "SCUS_971.67"
 
 DEFAULT_CONFIG_INI :: `[Video]
-scale = 3
+scale = auto
 backend = Vulkan
 upscaler = linear
 fullscreen = false

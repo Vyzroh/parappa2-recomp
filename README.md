@@ -16,7 +16,7 @@ A native PC static recompilation port of ***PaRappa the Rapper 2 (USA) (En,Ja)**
 This project ships a full [**RecompLauncher**](https://recomplauncher.com) integration (`recomplauncher.json`):
 
 - **Windowless Easy Setup (`PaRappa2Prepare`):** Validates your `SCUS-97167` disc image and statically recompiles all 2,766 EE functions + VU1 microcode locally into `{data}/Recomp/native.bin` in under a second — **no external compiler required** and **no 4.3 GB ISO duplication**.
-- **In-Launcher & Big Picture Settings:** Configure Internal Resolution (`1×`–`6×`), Graphics Backend (`Vulkan` / `Software`), Upscaler (`Linear` / `AMD FSR 1`), Display Mode (`Windowed` / `Fullscreen`, or press `F11` / `Alt+Enter` anytime), Audio Output (`Enabled` / `Muted`), and Master Volume (`0`–`100%`) directly inside RecompLauncher.
+- **In-Launcher & Big Picture Settings:** Configure Internal Resolution (`Auto`, `1×`–`6×`), Graphics Backend (`Vulkan` / `Software`), Upscaler (`Linear` / `AMD FSR 1`), Display Mode (`Windowed` / `Fullscreen`, or press `F11` / `Alt+Enter` anytime), Audio Output (`Enabled` / `Muted`), and Master Volume (`0`–`100%`) directly inside RecompLauncher.
 - **Recomp Achievements:** Integrates the [RecompAchievements](https://github.com/elripalda/RecompAchievements) SDK (`ps2` EE RAM reader, 60 Hz vblank polling) for achievements, Beaten/Mastered tracking, leaderboards, and rich presence. Acts as a zero-overhead no-op outside RecompLauncher.
 - **Portable Data Layout:** All saves (`{data}/Cards`), settings (`{data}/config.ini`), recompiled binaries (`{data}/Recomp`), diagnostic logs (`{data}/Logs/prepare.log` & `{data}/Logs/runner.log`), screenshots, and cache live strictly under `{data}` so updates never wipe your saves or recompiled setup.
 
@@ -26,6 +26,7 @@ This project ships a full [**RecompLauncher**](https://recomplauncher.com) integ
 2. Run **Easy Setup** and select your legally dumped USA (`SCUS-97167`) `.iso` (or `.bin`/`.cue`) file directly (do not select a `.zip`/`.7z`/`.chd` archive or a mounted virtual drive folder). Keep your disc image in place afterward, as audio/video streams from it during gameplay.
 3. **Troubleshooting:**
    - Diagnostic logs are written automatically to `recompdata/Logs/prepare.log` (Easy Setup) and `recompdata/Logs/runner.log` (Game Launch).
+   - **Low frame rate or crackling audio (integrated / older AMD Radeon graphics):** set **Internal Resolution** to **Auto** (or `1×` / `2×`) in the game's settings, and update your graphics driver (AMD Adrenalin `24.12.1` or newer adds the Vulkan pixel-interlock feature the renderer runs fastest with). `runner.log` names the GPU, its driver, and the resolution scale in use. Audio slows down with the frame rate, so restoring full speed also clears the distortion.
    - If Play fails with *"disc image not found"* after Easy Setup already finished, open the game's **Manage → Launch Options** in RecompLauncher and clear any saved `--disc ...` folder argument, then press **Play**.
    - To test manually from Command Prompt inside the installed game folder (Windows), quote paths and point `--user-dir` at `recompdata`:
      ```bat
@@ -35,7 +36,7 @@ This project ships a full [**RecompLauncher**](https://recomplauncher.com) integ
 ## Verified Status
 
 - **Static Recompilation:** Full `SCUS_971.67` EE `.text` (`0x00100000`–`0x00185394`) and VU `.vutext` (`0x001853a0`–`0x00187bf0`) compiled to native x86-64 via Odin.
-- **Graphics:** Vulkan hardware renderer (default `3×` internal resolution, `1920×1344` / `4K` capable) and software fallback (`PS_SW=1`), with accurate CLUT palettes, depth-of-field blur, and clean Z-buffer handling.
+- **Graphics:** Vulkan hardware renderer (default `3×` internal resolution, `1920×1344` / `4K` capable; **Auto** drops to `2×` / `1×` on integrated graphics) and multi-threaded software fallback (`PS_SW=1`), with accurate CLUT palettes, depth-of-field blur, and clean Z-buffer handling.
 - **Audio:** Full 48 kHz stereo SPU2 output via native IOP emulation of `WAVE2PS2.IRX`, `TAPCTRL.IRX`, `SDRDRV.IRX`, `MODHSYN.IRX`, and `MODMIDI.IRX` streaming `.WP2`/`.INT` audio directly from the disc image.
 - **Gameplay:** Verified through boot/logos, Title Screen, Save System File / Memory Card creation, City Hall overworld, Mode Select, Stage 1 intro cutscene, and Boxy Boy's rhythm tutorial & Beard Burger stage with zero unimplemented calls (`unimplemented: []`) and zero fatal errors.
 
@@ -70,9 +71,11 @@ Override defaults in `settings.tsv` or via environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
-| `PS_SCALE` | `3` | Internal resolution multiplier (`1`–`8`, Vulkan) |
+| `PS_SCALE` | `3` | Internal resolution multiplier (`1`–`8`, Vulkan); unset picks automatically (`3×`, or lower on integrated graphics) |
 | `PS_UPSCALER` | *(linear)* | Set `fsr1` for AMD FidelityFX Super Resolution 1 |
 | `PS_SW` | `0` | Set `1` to use the software GS renderer |
+| `PS_BANDS` | *(auto)* | Software GS worker threads (default: one per CPU core, up to four) |
+| `PS_OVERLAP` | `1` | Set `0` to turn off the exact primitive-overlap test on GPUs without pixel interlock (diagnostic) |
 | `PS_DISC` | *(auto)* | Explicit path to your PS2 ISO dump |
 
 Memory card saves are stored locally in `.local/cards/`.

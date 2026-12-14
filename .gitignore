@@ -47,3 +47,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Local session handoff notes (never committed)
+*HANDOFF*.md
+*handoff*.md
+*Handoff*.md

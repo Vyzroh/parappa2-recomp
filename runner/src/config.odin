@@ -1,11 +1,14 @@
 // CLI argument, {data}/config.ini, diagnostic runner.log, and disc/path resolution for PaRappa2Runner.
 package main
 
+import "base:runtime"
 import "core:fmt"
+import "core:io"
 import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "ps:core"
 
 Runner_Config :: struct {
@@ -42,17 +45,78 @@ init_runner_log :: proc(data_dir: string) {
 	}
 	g_log_path = p
 	g_log_file = f
+	// From here on what the runtime reports on stderr (the GPU and its driver,
+	// the renderer and its scale, warnings) goes to runner.log as well: a
+	// player started from RecompLauncher has no console to read it from.
+	if g_stderr == nil && os.stderr != nil && os.stderr.stream.procedure != nil {
+		g_stderr = os.stderr
+		g_tee = {
+			impl = g_stderr.impl,
+			stream = {procedure = stderr_tee},
+		}
+		os.stderr = &g_tee
+	}
+}
+
+// The process's own stderr, the file that stands in for it (same handle, so
+// what asks about the handle still gets it), and how much of the runtime's
+// output this run has put in runner.log, which keeps LOG_TEE_MAX bytes of it.
+@(private = "file")
+g_stderr: ^os.File
+@(private = "file")
+g_tee: os.File
+@(private = "file")
+g_tee_bytes: int
+@(private = "file")
+LOG_TEE_MAX :: 4 << 20
+
+// The runtime writes from several threads, and so does runner_log.
+@(private = "file")
+g_log_lock: sync.Mutex
+
+// os.stderr's stream once runner.log is open: every call goes to the real
+// stderr, and a write to runner.log too (not flushed to disk each time, as
+// runner_log's lines are: the runtime can write many).
+@(private = "file")
+stderr_tee :: proc(
+	stream_data: rawptr,
+	mode: os.File_Stream_Mode,
+	p: []byte,
+	offset: i64,
+	whence: io.Seek_From,
+	allocator: runtime.Allocator,
+) -> (
+	n: i64,
+	err: os.Error,
+) {
+	n, err = g_stderr.stream.procedure(g_stderr.stream.data, mode, p, offset, whence, allocator)
+	if mode != .Write {return}
+	sync.lock(&g_log_lock)
+	defer sync.unlock(&g_log_lock)
+	if g_log_file != nil && g_tee_bytes < LOG_TEE_MAX {
+		g_tee_bytes += len(p)
+		_, _ = os.write(g_log_file, p)
+		if g_tee_bytes >= LOG_TEE_MAX {
+			_, _ = os.write_string(g_log_file, "\n[runner.log holds no more of the runtime's output for this run]\n")
+		}
+	}
+	// Started without a console there is no stderr to take it: the log has it.
+	return i64(len(p)), nil
 }
 
 runner_log :: proc(format: string, args: ..any) {
-	if g_log_file == nil {return}
 	msg := fmt.tprintf(format, ..args)
+	sync.lock(&g_log_lock)
+	defer sync.unlock(&g_log_lock)
+	if g_log_file == nil {return}
 	_, _ = os.write_string(g_log_file, msg)
 	_, _ = os.write_string(g_log_file, "\n")
 	_ = os.flush(g_log_file)
 }
 
 close_runner_log :: proc() {
+	sync.lock(&g_log_lock)
+	defer sync.unlock(&g_log_lock)
 	if g_log_file != nil {
 		_ = os.flush(g_log_file)
 		os.close(g_log_file)
@@ -418,12 +482,10 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 	if core.env("COMPAT") == "1" {
 		return
 	}
-	if cfg.scale != "" {
-		if n, ok := strconv.parse_int(cfg.scale); ok && n >= 1 && n <= 8 {
-			set_env_if_unset("PS_SCALE", cfg.scale)
-		}
-	} else {
-		set_env_if_unset("PS_SCALE", "3")
+	// "auto" (or nothing) leaves PS_SCALE unset: the renderer then picks 3x, or
+	// a lower scale on an integrated GPU.
+	if n, ok := strconv.parse_int(cfg.scale); ok && n >= 1 && n <= 8 {
+		set_env_if_unset("PS_SCALE", cfg.scale)
 	}
 
 	if strings.equal_fold(cfg.backend, "software") || strings.equal_fold(cfg.backend, "sw") {
