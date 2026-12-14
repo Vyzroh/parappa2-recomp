@@ -16,7 +16,8 @@
         }
       ],
       "check": {
-        "ids": ["SCUS-97167"]
+        "ids": ["SCUS-97167"],
+        "iso9660": "SCUS_971.67"
       },
       "dumps": [
         {
@@ -40,10 +41,8 @@
   "start": {
     "program": ["PaRappa2Runner.exe", "PaRappa2Runner"],
     "args": [
-      "--disc",
-      "{input:game}",
-      "--user-dir",
-      "{data}"
+      "--disc={input:game}",
+      "--user-dir={data}"
     ]
   },
   "config": [
@@ -133,11 +132,13 @@
       "group": "Audio",
       "label": "Audio Output",
       "help": "Enable or mute 48 kHz stereo SPU2 audio output.",
-      "in": "args",
       "choices": [
-        { "label": "Enabled", "args": [] },
-        { "label": "Muted", "args": ["--mute"] }
-      ]
+        { "label": "Enabled", "set": { "Audio/muted": "false" } },
+        { "label": "Muted", "set": { "Audio/muted": "true" } }
+      ],
+      "defaults": {
+        "Audio/muted": "false"
+      }
     },
     {
       "id": "volume",
@@ -167,9 +168,6 @@
     "logs": [
       { "path": "{data}/Logs" }
     ],
-    "mods": [
-      { "path": "{data}/Mods" }
-    ],
     "screenshots": [
       { "path": "{data}/Screenshots" }
     ],
@@ -183,12 +181,6 @@
       "label": "Open Screenshots Folder",
       "help": "Open screenshots captured in-game with F9.",
       "open": "screenshots"
-    },
-    {
-      "id": "mods",
-      "label": "Open Mods Folder",
-      "help": "Open the local mods directory.",
-      "open": "mods"
     },
     {
       "id": "logs",
@@ -207,12 +199,12 @@
     "windows": {
       "version": "10",
       "graphics": {
-        "vulkan": "1.1"
+        "vulkan": "1.3"
       }
     },
     "linux": {
       "graphics": {
-        "vulkan": "1.1"
+        "vulkan": "1.3"
       }
     },
     "macos": {

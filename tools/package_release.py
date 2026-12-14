@@ -112,6 +112,10 @@ def collect_release_files() -> list[tuple[Path, str]]:
         if not sdl.is_file():
             raise FileNotFoundError(f"Missing SDL2.dll at {sdl}")
         files.append((sdl, "SDL2.dll"))
+    elif platform.system() == "Darwin":
+        for dylib in sorted(BUILD_DIR.glob("*.dylib")):
+            if dylib.is_file():
+                files.append((dylib, dylib.name))
 
     return files
 

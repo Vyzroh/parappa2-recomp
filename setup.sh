@@ -53,7 +53,22 @@ fi
 
 mkdir -p build
 COMMIT="$(git -C "$PS_RECOMP" rev-parse HEAD)"
+if [ -z "${PORT_VERSION:-}" ]; then
+	PORT_VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+fi
 PORT_VERSION="${PORT_VERSION:-0.1.0}"
+
+PATCH_HASH="none"
+if [ -f patches/ps-recomp-parappa2.patch ]; then
+	if command -v sha256sum >/dev/null 2>&1; then
+		PATCH_HASH="$(sha256sum patches/ps-recomp-parappa2.patch | awk '{print substr($1,1,16)}')"
+	elif command -v shasum >/dev/null 2>&1; then
+		PATCH_HASH="$(shasum -a 256 patches/ps-recomp-parappa2.patch | awk '{print substr($1,1,16)}')"
+	elif command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
+		PY_BIN="$(command -v python3 || command -v python)"
+		PATCH_HASH="$("$PY_BIN" -c 'import hashlib; print(hashlib.sha256(open("patches/ps-recomp-parappa2.patch","rb").read()).hexdigest()[:16])')"
+	fi
+fi
 
 copy_sdl_dll() {
 	if [ "$IS_WIN" = "1" ]; then
@@ -61,6 +76,32 @@ copy_sdl_dll() {
 		sdl_dll="$(dirname "$ODIN")/vendor/sdl2/SDL2.dll"
 		if [ -f "$sdl_dll" ]; then
 			cp -f "$sdl_dll" build/SDL2.dll
+		fi
+	elif [ "$(uname -s)" = "Darwin" ]; then
+		local target="${1:-build/PaRappa2}"
+		if command -v brew >/dev/null 2>&1; then
+			local sdl_prefix mv_prefix vl_prefix
+			sdl_prefix="$(brew --prefix sdl2 2>/dev/null || true)"
+			if [ -n "$sdl_prefix" ] && [ -f "$sdl_prefix/lib/libSDL2-2.0.0.dylib" ]; then
+				cp -f "$sdl_prefix/lib/libSDL2-2.0.0.dylib" build/libSDL2-2.0.0.dylib
+				chmod 755 build/libSDL2-2.0.0.dylib
+			fi
+			vl_prefix="$(brew --prefix vulkan-loader 2>/dev/null || true)"
+			if [ -n "$vl_prefix" ] && [ -f "$vl_prefix/lib/libvulkan.1.dylib" ]; then
+				cp -f "$vl_prefix/lib/libvulkan.1.dylib" build/libvulkan.1.dylib
+				chmod 755 build/libvulkan.1.dylib
+			fi
+			mv_prefix="$(brew --prefix molten-vk 2>/dev/null || true)"
+			if [ -n "$mv_prefix" ] && [ -f "$mv_prefix/lib/libMoltenVK.dylib" ]; then
+				cp -f "$mv_prefix/lib/libMoltenVK.dylib" build/libMoltenVK.dylib
+				chmod 755 build/libMoltenVK.dylib
+			fi
+		fi
+		if command -v install_name_tool >/dev/null 2>&1 && [ -f "$target" ]; then
+			install_name_tool -add_rpath "@executable_path" "$target" 2>/dev/null || true
+			for dylib in /opt/homebrew/opt/sdl2/lib/libSDL2-2.0.0.dylib /usr/local/opt/sdl2/lib/libSDL2-2.0.0.dylib; do
+				install_name_tool -change "$dylib" "@rpath/libSDL2-2.0.0.dylib" "$target" 2>/dev/null || true
+			done
 		fi
 	fi
 }
@@ -77,6 +118,8 @@ if [ "${1:-}" = "launcher" ]; then
 	"$ODIN" build prepare/src \
 		-collection:ps="$PS_RECOMP" \
 		-define:COMMIT="$COMMIT" \
+		-define:PORT_VERSION="$PORT_VERSION" \
+		-define:PATCH_HASH="$PATCH_HASH" \
 		-o:speed \
 		-out:"build/PaRappa2Prepare${EXE}"
 
@@ -90,7 +133,7 @@ if [ "${1:-}" = "launcher" ]; then
 		-o:speed \
 		-out:"build/PaRappa2Runner${EXE}"
 
-	copy_sdl_dll
+	copy_sdl_dll "build/PaRappa2Runner${EXE}"
 	echo "==> RecompLauncher build complete: build/PaRappa2Prepare${EXE}, build/PaRappa2Runner${EXE}"
 	exit 0
 fi

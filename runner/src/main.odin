@@ -11,6 +11,7 @@ TITLE :: "PaRappa the Rapper 2"
 main :: proc() {
 	cfg := resolve_config()
 	apply_runtime_settings(cfg)
+	runner_log("booting ps2 runtime...")
 	ps2.boot(
 		{
 			disc   = cfg.disc,
@@ -22,6 +23,8 @@ main :: proc() {
 			quit   = ach_shutdown,
 		},
 	)
+	runner_log("ps2.boot failed or returned unexpectedly (exit 1)")
+	close_runner_log()
 	ach_shutdown()
 	os.exit(1)
 }

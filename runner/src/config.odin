@@ -1,4 +1,4 @@
-// CLI argument, {data}/config.ini, and standalone disc/path resolution for PaRappa2Runner.
+// CLI argument, {data}/config.ini, diagnostic runner.log, and disc/path resolution for PaRappa2Runner.
 package main
 
 import "core:fmt"
@@ -24,23 +24,90 @@ Runner_Config :: struct {
 }
 
 @(private = "file")
-file_exists :: proc(path: string) -> bool {
-	if path == "" {return false}
-	info, err := os.stat(path, context.temp_allocator)
-	if err != nil {return false}
-	return info.type == .Regular
+g_log_file: ^os.File
+
+g_log_path: string
+
+@(private = "file")
+init_runner_log :: proc(data_dir: string) {
+	if data_dir == "" {return}
+	logs_dir, _ := filepath.join({data_dir, "Logs"}, context.temp_allocator)
+	if merr := os.make_directory_all(logs_dir); merr != nil && !(merr == .Exist && os.is_dir(logs_dir)) {
+		return
+	}
+	p, _ := filepath.join({logs_dir, "runner.log"}, context.allocator)
+	f, err := os.open(p, {.Write, .Create, .Trunc})
+	if err != nil {
+		return
+	}
+	g_log_path = p
+	g_log_file = f
+}
+
+runner_log :: proc(format: string, args: ..any) {
+	if g_log_file == nil {return}
+	msg := fmt.tprintf(format, ..args)
+	_, _ = os.write_string(g_log_file, msg)
+	_, _ = os.write_string(g_log_file, "\n")
+	_ = os.flush(g_log_file)
+}
+
+close_runner_log :: proc() {
+	if g_log_file != nil {
+		_ = os.flush(g_log_file)
+		os.close(g_log_file)
+		g_log_file = nil
+	}
 }
 
 @(private = "file")
-find_iso_in :: proc(dir: string) -> string {
+trim_quotes :: proc(s: string) -> string {
+	t := strings.trim_space(s)
+	if len(t) >= 2 && t[0] == '"' && t[len(t) - 1] == '"' {
+		return t[1:len(t) - 1]
+	}
+	return t
+}
+
+@(private = "file")
+file_readable :: proc(path: string) -> (ok: bool, err: os.Error) {
+	if path == "" {
+		return false, .Not_Exist
+	}
+	if os.is_dir(path) {
+		return false, .Invalid_Path
+	}
+	// Open directly so Windows symlinks / OneDrive reparse points do not hit os.stat dwShareMode=0.
+	f, oerr := os.open(path)
+	if oerr != nil {
+		return false, oerr
+	}
+	os.close(f)
+	return true, nil
+}
+
+@(private = "file")
+file_exists :: proc(path: string) -> bool {
+	ok, _ := file_readable(path)
+	return ok
+}
+
+@(private = "file")
+find_disc_in :: proc(dir: string) -> string {
+	if dir == "" || !os.is_dir(dir) {return ""}
 	preferred, _ := filepath.join({dir, "PaRappa the Rapper 2 (USA) (En,Ja).iso"}, context.allocator)
 	if file_exists(preferred) {return preferred}
 	entries, err := os.read_all_directory_by_path(dir, context.temp_allocator)
 	if err != nil {return ""}
-	for e in entries {
-		if e.type == .Regular && strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".iso") {
-			p, _ := filepath.join({dir, e.name}, context.allocator)
-			return p
+	for ext in ([]string{".iso", ".cue", ".bin"}) {
+		for e in entries {
+			if e.type == .Directory {continue}
+			if strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ext) {
+				p, _ := filepath.join({dir, e.name}, context.allocator)
+				if file_exists(p) {
+					return p
+				}
+			}
 		}
 	}
 	return ""
@@ -49,7 +116,11 @@ find_iso_in :: proc(dir: string) -> string {
 @(private = "file")
 load_ini :: proc(path: string, cfg: ^Runner_Config) {
 	raw, err := os.read_entire_file(path, context.temp_allocator)
-	if err != nil {return}
+	if err != nil {
+		runner_log("config.ini not loaded (%s): %v", path, err)
+		return
+	}
+	runner_log("loaded config.ini: %s", path)
 	section := ""
 	rest := string(raw)
 	for line in strings.split_lines_iterator(&rest) {
@@ -95,48 +166,51 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 		fmt.eprintln("parappa2: cannot determine executable directory:", err)
 		os.exit(1)
 	}
+	manifest_beside_exe, _ := filepath.join({exe_dir, "recomplauncher.json"}, context.temp_allocator)
 	base := filepath.base(exe_dir)
-	if base == "build" || base == "port" || base == ".build" {
+	if (base == "build" || base == "port" || base == ".build") && !file_exists(manifest_beside_exe) {
 		cfg.root = filepath.dir(exe_dir)
 	} else {
 		cfg.root = exe_dir
 	}
 
-	// Track explicit CLI overrides so they beat config.ini.
+	// Track explicit CLI overrides so they beat config.ini, and inspect --disc/--game candidates safely.
 	cli_scale, cli_backend, cli_upscaler, cli_fullscreen, cli_muted, cli_volume: string
+	disc_args := make([dynamic]string, context.temp_allocator)
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
+		next_ok := i + 1 < len(args) && !strings.has_prefix(args[i + 1], "-")
 		switch {
 		case a == "--user-dir" || a == "--data":
-			if i + 1 < len(args) {i += 1; cfg.data_dir = args[i]}
+			if next_ok {i += 1; cfg.data_dir = trim_quotes(args[i])}
 		case strings.has_prefix(a, "--user-dir="):
-			cfg.data_dir = a[len("--user-dir="):]
+			cfg.data_dir = trim_quotes(a[len("--user-dir="):])
 		case strings.has_prefix(a, "--data="):
-			cfg.data_dir = a[len("--data="):]
+			cfg.data_dir = trim_quotes(a[len("--data="):])
 		case a == "--disc" || a == "--game":
-			if i + 1 < len(args) {i += 1; cfg.disc = args[i]}
+			if next_ok {i += 1; append(&disc_args, trim_quotes(args[i]))}
 		case strings.has_prefix(a, "--disc="):
-			cfg.disc = a[len("--disc="):]
+			append(&disc_args, trim_quotes(a[len("--disc="):]))
 		case strings.has_prefix(a, "--game="):
-			cfg.disc = a[len("--game="):]
+			append(&disc_args, trim_quotes(a[len("--game="):]))
 		case a == "--native":
-			if i + 1 < len(args) {i += 1; cfg.native = args[i]}
+			if next_ok {i += 1; cfg.native = trim_quotes(args[i])}
 		case strings.has_prefix(a, "--native="):
-			cfg.native = a[len("--native="):]
+			cfg.native = trim_quotes(a[len("--native="):])
 		case a == "--scale":
-			if i + 1 < len(args) {i += 1; cli_scale = args[i]}
+			if next_ok {i += 1; cli_scale = args[i]}
 		case strings.has_prefix(a, "--scale="):
 			cli_scale = a[len("--scale="):]
 		case a == "--backend":
-			if i + 1 < len(args) {i += 1; cli_backend = args[i]}
+			if next_ok {i += 1; cli_backend = args[i]}
 		case strings.has_prefix(a, "--backend="):
 			cli_backend = a[len("--backend="):]
 		case a == "--sw":
 			cli_backend = "Software"
 		case a == "--upscaler":
-			if i + 1 < len(args) {i += 1; cli_upscaler = args[i]}
+			if next_ok {i += 1; cli_upscaler = args[i]}
 		case strings.has_prefix(a, "--upscaler="):
 			cli_upscaler = a[len("--upscaler="):]
 		case a == "--fullscreen":
@@ -148,20 +222,54 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 		case a == "--no-mute":
 			cli_muted = "false"
 		case a == "--volume":
-			if i + 1 < len(args) {i += 1; cli_volume = args[i]}
+			if next_ok {i += 1; cli_volume = args[i]}
 		case strings.has_prefix(a, "--volume="):
 			cli_volume = a[len("--volume="):]
-		case !strings.has_prefix(a, "-") && cfg.disc == "":
-			if file_exists(a) {cfg.disc = a}
+		case !strings.has_prefix(a, "-"):
+			cand := trim_quotes(a)
+			if cand != "" && (os.is_dir(cand) || file_exists(cand)) {
+				append(&disc_args, cand)
+			}
 		}
 	}
 
+	data_source := "cli"
 	if cfg.data_dir == "" {
 		if env_data, ok := os.lookup_env("RECOMPLAUNCHER_DATA", context.allocator); ok && env_data != "" {
-			cfg.data_dir = env_data
+			cfg.data_dir = trim_quotes(env_data)
+			data_source = "RECOMPLAUNCHER_DATA"
 		} else {
-			cfg.data_dir, _ = filepath.join({cfg.root, ".local"}, context.allocator)
+			exe_rl_data, _ := filepath.join({exe_dir, "recompdata"}, context.allocator)
+			root_rl_data, _ := filepath.join({cfg.root, "recompdata"}, context.allocator)
+			if os.is_dir(exe_rl_data) {
+				cfg.data_dir = exe_rl_data
+				data_source = "auto(exe_dir/recompdata)"
+			} else if cfg.root != exe_dir && os.is_dir(root_rl_data) {
+				cfg.data_dir = root_rl_data
+				data_source = "auto(root/recompdata)"
+			} else {
+				cfg.data_dir, _ = filepath.join({cfg.root, ".local"}, context.allocator)
+				data_source = "fallback(.local)"
+			}
 		}
+	}
+
+	init_runner_log(cfg.data_dir)
+	cwd, _ := os.get_working_directory(context.temp_allocator)
+	rl_flag, _ := os.lookup_env("RECOMPLAUNCHER", context.temp_allocator)
+	rl_data, _ := os.lookup_env("RECOMPLAUNCHER_DATA", context.temp_allocator)
+	ps_disc_env, _ := core.env_lookup("DISC")
+
+	runner_log("================================================================")
+	runner_log("PaRappa2Runner started")
+	runner_log("version=%s commit=%s arch=%s", PORT_VERSION, core.COMMIT, core.NATIVE_ARCH_NAME)
+	runner_log("exe_dir=%s", exe_dir)
+	runner_log("cwd=%s", cwd)
+	runner_log("cfg.root=%s", cfg.root)
+	runner_log("cfg.data_dir=%s (source=%s)", cfg.data_dir, data_source)
+	runner_log("RECOMPLAUNCHER=%q RECOMPLAUNCHER_DATA=%q PS_DISC=%q", rl_flag, rl_data, ps_disc_env)
+	for arg, idx in os.args {
+		runner_log("argv[%d]=%q", idx, arg)
 	}
 
 	// Load {data}/config.ini before applying explicit CLI overrides.
@@ -175,40 +283,125 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	if cli_muted != "" {cfg.muted = cli_muted}
 	if cli_volume != "" {cfg.volume = cli_volume}
 
-	// Disc fallback order: CLI -> PS_DISC -> auto-discover in exe/root dirs.
-	if cfg.disc == "" {
-		if env_disc, ok := core.env_lookup("DISC"); ok && file_exists(env_disc) {
-			cfg.disc = env_disc
+	// Evaluate CLI disc candidates while self-healing trailing directory args (e.g. Launch Options `--disc <folder>`).
+	last_bad_disc := ""
+	last_bad_reason := ""
+	disc_source := ""
+	for cand in disc_args {
+		if os.is_dir(cand) {
+			if cfg.disc != "" {
+				runner_log("ignoring trailing --disc directory argument %q; keeping valid disc %q", cand, cfg.disc)
+				fmt.eprintln("parappa2: ignoring trailing folder --disc option:", cand)
+				continue
+			}
+			if found := find_disc_in(cand); found != "" {
+				cfg.disc = strings.clone(found)
+				disc_source = fmt.tprintf("cli-dir(%s)", cand)
+				runner_log("resolved disc inside directory %q -> %q", cand, cfg.disc)
+			} else {
+				last_bad_disc = cand
+				last_bad_reason = "directory contains no .iso, .cue, or .bin disc image"
+				runner_log("disc candidate is directory without disc image: %q", cand)
+			}
+		} else if ok, oerr := file_readable(cand); ok {
+			cfg.disc = strings.clone(cand)
+			disc_source = "cli"
+		} else {
+			last_bad_disc = cand
+			last_bad_reason = fmt.tprintf("%v", oerr)
+			runner_log("disc candidate unusable %q: %v", cand, oerr)
+		}
+	}
+
+	// Disc fallback order: PS_DISC -> {data}/Recomp/disc.txt -> auto-discover in exe/root/cwd.
+	if cfg.disc == "" && ps_disc_env != "" {
+		if ok, oerr := file_readable(ps_disc_env); ok {
+			cfg.disc = strings.clone(ps_disc_env)
+			disc_source = "PS_DISC"
+		} else {
+			last_bad_disc = ps_disc_env
+			last_bad_reason = fmt.tprintf("PS_DISC: %v", oerr)
+			runner_log("PS_DISC unusable %q: %v", ps_disc_env, oerr)
 		}
 	}
 	if cfg.disc == "" {
-		cfg.disc = find_iso_in(exe_dir)
+		saved_disc_file, _ := filepath.join({cfg.data_dir, "Recomp", "disc.txt"}, context.temp_allocator)
+		if raw_disc, rerr := os.read_entire_file(saved_disc_file, context.temp_allocator); rerr == nil {
+			cand := trim_quotes(string(raw_disc))
+			if ok, oerr := file_readable(cand); ok {
+				cfg.disc = strings.clone(cand)
+				disc_source = "Recomp/disc.txt"
+			} else if cand != "" {
+				last_bad_disc = cand
+				last_bad_reason = fmt.tprintf("saved disc.txt: %v", oerr)
+				runner_log("saved disc.txt unusable %q: %v", cand, oerr)
+			}
+		}
+	}
+	if cfg.disc == "" {
+		if found := find_disc_in(exe_dir); found != "" {
+			cfg.disc = found
+			disc_source = "auto(exe_dir)"
+		}
 	}
 	if cfg.disc == "" && cfg.root != exe_dir {
-		cfg.disc = find_iso_in(cfg.root)
+		if found := find_disc_in(cfg.root); found != "" {
+			cfg.disc = found
+			disc_source = "auto(root)"
+		}
 	}
-	if cfg.disc == "" || !file_exists(cfg.disc) {
-		fmt.eprintln("parappa2: disc image not found. Run setup or pass --disc <path-to-iso>.")
+	if cfg.disc == "" && cwd != "" && cwd != exe_dir && cwd != cfg.root {
+		if found := find_disc_in(cwd); found != "" {
+			cfg.disc = found
+			disc_source = "auto(cwd)"
+		}
+	}
+
+	if ok, d_err := file_readable(cfg.disc); cfg.disc == "" || !ok {
+		if last_bad_disc == "" {
+			last_bad_disc = cfg.disc if cfg.disc != "" else "(none supplied)"
+		}
+		if last_bad_reason == "" {
+			last_bad_reason = fmt.tprintf("%v", d_err) if cfg.disc != "" else "no disc argument or .iso/.cue/.bin found"
+		}
+		runner_log("FATAL(exit 2): disc image not found (tried=%q reason=%q)", last_bad_disc, last_bad_reason)
+		close_runner_log()
+		fmt.eprintf("parappa2: disc image not found (tried: %s; reason: %s).\n", last_bad_disc, last_bad_reason)
+		fmt.eprintln("parappa2: Run Easy Setup in RecompLauncher, clear Launch Options if a folder was saved, or pass --disc=<iso-file> --user-dir=<recompdata-location>.")
+		if g_log_path != "" {
+			fmt.eprintln("parappa2: Diagnostic log:", g_log_path)
+		}
 		os.exit(2)
 	}
+	runner_log("resolved disc=%q (source=%s)", cfg.disc, disc_source)
 
 	// Native blob: explicit --native -> {data}/Recomp/native.bin.
 	if cfg.native == "" {
 		cand, _ := filepath.join({cfg.data_dir, "Recomp", "native.bin"}, context.allocator)
 		if file_exists(cand) {
 			cfg.native = cand
+		} else {
+			cfg.native = cand
 		}
 	}
-	if cfg.native == "" || !file_exists(cfg.native) {
-		fmt.eprintln("parappa2: recompiled native.bin not found under", cfg.data_dir)
-		fmt.eprintln("Run PaRappa2Prepare first to recompile your PaRappa the Rapper 2 disc.")
+	if ok, n_err := file_readable(cfg.native); !ok {
+		runner_log("FATAL(exit 2): native.bin missing/unreadable at %q: %v", cfg.native, n_err)
+		close_runner_log()
+		fmt.eprintf("parappa2: recompiled native.bin not found at %s (%v).\n", cfg.native, n_err)
+		fmt.eprintln("parappa2: Run Easy Setup in RecompLauncher, or pass --user-dir=<recompdata-location>.")
+		if g_log_path != "" {
+			fmt.eprintln("parappa2: Diagnostic log:", g_log_path)
+		}
 		os.exit(2)
 	}
+	runner_log("resolved native=%q", cfg.native)
 
 	// Ensure user data directories live strictly under {data}.
-	for sub in ([]string{"Cards", "Logs", "Mods", "Cache", "Screenshots"}) {
+	for sub in ([]string{"Cards", "Logs", "Cache", "Screenshots"}) {
 		p, _ := filepath.join({cfg.data_dir, sub}, context.temp_allocator)
 		if merr := os.make_directory_all(p); merr != nil && !(merr == .Exist && os.is_dir(p)) {
+			runner_log("FATAL(exit 1): cannot create directory %q: %v", p, merr)
+			close_runner_log()
 			fmt.eprintln("parappa2: cannot create directory", p, merr)
 			os.exit(1)
 		}
@@ -235,20 +428,26 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 
 	if strings.equal_fold(cfg.backend, "software") || strings.equal_fold(cfg.backend, "sw") {
 		set_env_if_unset("PS_SW", "1")
-	} else if cfg.backend != "" {
+	} else {
 		set_env_if_unset("PS_SW", "0")
 	}
 
 	if strings.equal_fold(cfg.upscaler, "fsr1") {
 		set_env_if_unset("PS_UPSCALER", "fsr1")
+	} else {
+		set_env_if_unset("PS_UPSCALER", "linear")
 	}
 
 	if strings.equal_fold(cfg.fullscreen, "true") || cfg.fullscreen == "1" {
 		set_env_if_unset("PS_FULLSCREEN", "1")
+	} else {
+		set_env_if_unset("PS_FULLSCREEN", "0")
 	}
 
 	if strings.equal_fold(cfg.muted, "true") || cfg.muted == "1" {
 		set_env_if_unset("PS_MUTE", "1")
+	} else {
+		set_env_if_unset("PS_MUTE", "0")
 	}
 
 	if cfg.volume != "" {
@@ -257,5 +456,17 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 			vol := clamp(int(v + 0.5), 0, 100)
 			set_env_if_unset("PS_VOLUME", fmt.tprintf("%d", vol))
 		}
+	} else {
+		set_env_if_unset("PS_VOLUME", "100")
 	}
+
+	runner_log(
+		"settings: PS_SCALE=%s PS_SW=%s PS_UPSCALER=%s PS_FULLSCREEN=%s PS_MUTE=%s PS_VOLUME=%s",
+		core.env("PS_SCALE"),
+		core.env("PS_SW"),
+		core.env("PS_UPSCALER"),
+		core.env("PS_FULLSCREEN"),
+		core.env("PS_MUTE"),
+		core.env("PS_VOLUME"),
+	)
 }

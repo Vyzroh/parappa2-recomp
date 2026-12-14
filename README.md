@@ -16,9 +16,21 @@ A native PC static recompilation port of ***PaRappa the Rapper 2 (USA) (En,Ja)**
 This project ships a full [**RecompLauncher**](https://recomplauncher.com) integration (`recomplauncher.json`):
 
 - **Windowless Easy Setup (`PaRappa2Prepare`):** Validates your `SCUS-97167` disc image and statically recompiles all 2,766 EE functions + VU1 microcode locally into `{data}/Recomp/native.bin` in under a second — **no external compiler required** and **no 4.3 GB ISO duplication**.
-- **In-Launcher & Big Picture Settings:** Configure Internal Resolution (`1×`–`6×`), Graphics Backend (`Vulkan` / `Software`), Upscaler (`Linear` / `AMD FSR 1`), Display Mode (`Windowed` / `Fullscreen`, or press `F11` / `Alt+Enter` anytime), and Audio Output (`Enabled` / `Muted`) directly inside RecompLauncher.
+- **In-Launcher & Big Picture Settings:** Configure Internal Resolution (`1×`–`6×`), Graphics Backend (`Vulkan` / `Software`), Upscaler (`Linear` / `AMD FSR 1`), Display Mode (`Windowed` / `Fullscreen`, or press `F11` / `Alt+Enter` anytime), Audio Output (`Enabled` / `Muted`), and Master Volume (`0`–`100%`) directly inside RecompLauncher.
 - **Recomp Achievements:** Integrates the [RecompAchievements](https://github.com/elripalda/RecompAchievements) SDK (`ps2` EE RAM reader, 60 Hz vblank polling) for achievements, Beaten/Mastered tracking, leaderboards, and rich presence. Acts as a zero-overhead no-op outside RecompLauncher.
-- **Portable Data Layout:** All saves (`{data}/Cards`), settings (`{data}/config.ini`), recompiled binaries (`{data}/Recomp`), logs, mods, and cache live strictly under `{data}` so updates never wipe your saves or recompiled setup.
+- **Portable Data Layout:** All saves (`{data}/Cards`), settings (`{data}/config.ini`), recompiled binaries (`{data}/Recomp`), diagnostic logs (`{data}/Logs/prepare.log` & `{data}/Logs/runner.log`), screenshots, and cache live strictly under `{data}` so updates never wipe your saves or recompiled setup.
+
+### Easy Setup & Troubleshooting (RecompLauncher Users)
+
+1. Install **PaRappa the Rapper 2 Recompiled** in [RecompLauncher](https://recomplauncher.com) (or download the latest archive from **Releases**).
+2. Run **Easy Setup** and select your legally dumped USA (`SCUS-97167`) `.iso` (or `.bin`/`.cue`) file directly (do not select a `.zip`/`.7z`/`.chd` archive or a mounted virtual drive folder). Keep your disc image in place afterward, as audio/video streams from it during gameplay.
+3. **Troubleshooting:**
+   - Diagnostic logs are written automatically to `recompdata/Logs/prepare.log` (Easy Setup) and `recompdata/Logs/runner.log` (Game Launch).
+   - If Play fails with *"disc image not found"* after Easy Setup already finished, open the game's **Manage → Launch Options** in RecompLauncher and clear any saved `--disc ...` folder argument, then press **Play**.
+   - To test manually from Command Prompt inside the installed game folder (Windows), quote paths and point `--user-dir` at `recompdata`:
+     ```bat
+     PaRappa2Runner.exe --user-dir=recompdata --disc="C:\path\to\PaRappa the Rapper 2 (USA) (En,Ja).iso"
+     ```
 
 ## Verified Status
 
