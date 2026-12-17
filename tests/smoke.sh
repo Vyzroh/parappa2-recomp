@@ -10,9 +10,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-BIN="build/PaRappa2.exe"
+# SMOKE_BIN=build/PaRappa2_native.exe (./setup.sh native) runs the release's native-only code, with PS_P6STUB=1 for the strict run.
+BIN="${SMOKE_BIN:-build/PaRappa2.exe}"
 if [ ! -x "$BIN" ]; then
-	echo "error: $BIN not found; run ./setup.sh first." >&2
+	echo "error: $BIN not found; run ./setup.sh (or ./setup.sh native) first." >&2
 	exit 1
 fi
 
@@ -22,6 +23,7 @@ rm -f shot_*.ppm .local/smoke/audio.wav
 echo "==> Running 4900-frame headless gameplay + audio smoke test..."
 LOG=".local/smoke/run.log"
 PS_HEADLESS=1 \
+PS_MUTE=1 \
 PS_SCALE=3 \
 PS_COMPAT=1 \
 PS_FRAMES=4900 \

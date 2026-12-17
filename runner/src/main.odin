@@ -4,12 +4,18 @@
 package main
 
 import "core:os"
+import render "../../render"
+import sound "../../sound"
+import sys "../../sys"
+import video "../../video"
 import "ps:ps2"
 
 TITLE :: "PaRappa the Rapper 2"
 
+cfg: Runner_Config
+
 main :: proc() {
-	cfg := resolve_config()
+	cfg = resolve_config()
 	apply_runtime_settings(cfg)
 	runner_log("booting ps2 runtime...")
 	ps2.boot(
@@ -17,10 +23,13 @@ main :: proc() {
 			disc   = cfg.disc,
 			title  = TITLE,
 			native = cfg.native,
+			learned = cfg.iop,
+			learned_failed = iop_failed,
 			cards  = cfg.cards,
 			setup  = setup_hook,
-			vblank = ach_frame,
-			quit   = ach_shutdown,
+			hooks  = sound_hook,
+			vblank = vblank_hook,
+			quit   = quit_hook,
 		},
 	)
 	runner_log("ps2.boot failed or returned unexpectedly (exit 1)")
@@ -29,7 +38,51 @@ main :: proc() {
 	os.exit(1)
 }
 
+iop_failed :: proc() {
+	runner_log("iop.bin could not be loaded: the sound modules run interpreted")
+}
+
+sound_hook :: proc() -> bool {
+	if !cfg.sound {return true}
+	if !sound.start(cfg.disc) {
+		runner_log("FATAL(exit 1): cannot read the disc image for the sound")
+		return false
+	}
+	if cfg.sys && !sys.start(cfg.disc) {
+		runner_log("FATAL(exit 1): cannot read the disc image for the disc reads")
+		return false
+	}
+	if cfg.video && !video.start(cfg.disc) {
+		runner_log("FATAL(exit 1): cannot read the disc image for the movie")
+		return false
+	}
+	if cfg.render && !render.start() {
+		runner_log("FATAL(exit 1): the renderer could not start (invalid PS_RENDER setting, or this GPU lacks what it needs; see the lines above)")
+		return false
+	}
+	return true
+}
+
+vblank_hook :: proc() {
+	ach_frame()
+	if cfg.render {
+		render.vblank()
+	}
+}
+
+quit_hook :: proc() {
+	if cfg.render {
+		render.finish()
+	}
+	ach_shutdown()
+}
+
 setup_hook :: proc() -> bool {
 	ach_init()
+	// Before the window: whether the native renderer presents without the GS.
+	if cfg.render && !render.setup() {
+		runner_log("FATAL(exit 1): invalid PS_RENDER setting")
+		return false
+	}
 	return true
 }

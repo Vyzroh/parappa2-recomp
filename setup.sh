@@ -2,8 +2,11 @@
 # Build PaRappa the Rapper 2 (SCUS-97167) static PC port & RecompLauncher binaries.
 #
 # Usage:
-#   ./setup.sh                  # standalone build: recompile ISO -> build/PaRappa2.exe
-#   ./setup.sh launcher         # RecompLauncher build (zero game data): PaRappa2Prepare + PaRappa2Runner
+#   ./setup.sh                  # dev build: recompile ISO -> build/PaRappa2.exe (the GS emulation is in it:
+#                               #   PS_RENDER=gs/compare, the Software GS; for tests and comparison only)
+#   ./setup.sh native           # standalone native-only build (the release's code): build/PaRappa2_native.exe
+#   ./setup.sh launcher         # RecompLauncher release (zero game data, native only):
+#                               #   PaRappa2Prepare + PaRappa2Runner, both -define:NATIVE_ONLY=true
 #   ./setup.sh rec              # recompile only into port/src/rec
 #   ./setup.sh clean            # clean generated code and build artifacts
 set -euo pipefail
@@ -114,18 +117,22 @@ if [ "${1:-}" = "launcher" ]; then
 		RL_ACH_DEFINE="-define:RL_ACH=true"
 	fi
 
-	echo "==> Building RecompLauncher setup helper (build/PaRappa2Prepare${EXE})"
+	# The release is native only: no emulated GS, VU, DMA, GIF, IPU, IOP or
+	# interpreter (core.NATIVE_ONLY). Easy Setup then makes native.bin alone.
+	echo "==> Building RecompLauncher setup helper (build/PaRappa2Prepare${EXE}, NATIVE_ONLY)"
 	"$ODIN" build prepare/src \
 		-collection:ps="$PS_RECOMP" \
+		-define:NATIVE_ONLY=true \
 		-define:COMMIT="$COMMIT" \
 		-define:PORT_VERSION="$PORT_VERSION" \
 		-define:PATCH_HASH="$PATCH_HASH" \
 		-o:speed \
 		-out:"build/PaRappa2Prepare${EXE}"
 
-	echo "==> Building RecompLauncher runner (build/PaRappa2Runner${EXE})"
+	echo "==> Building RecompLauncher runner (build/PaRappa2Runner${EXE}, NATIVE_ONLY)"
 	"$ODIN" build runner/src \
 		-collection:ps="$PS_RECOMP" \
+		-define:NATIVE_ONLY=true \
 		-define:COMMIT="$COMMIT" \
 		-define:PORT_VERSION="$PORT_VERSION" \
 		${RL_ACH_DEFINE} \
@@ -167,12 +174,28 @@ echo "==> Building static recompiler (build/recomp${EXE})"
 echo "==> Statically recompiling SCUS_971.67 from '$ISO' -> port/src/rec/"
 "./build/recomp${EXE}" build/recomp.tsv
 
+# The disc's own sound modules (PS_SOUND=old, dev build only): the native-only
+# build has no IOP to run them on.
+if [ "${1:-}" != "native" ]; then
+	echo "==> Recompiling the disc's sound modules (PS_SOUND=old only) -> build/iop.bin"
+	"$ODIN" build iop/cli -collection:ps="$PS_RECOMP" -o:speed -out:"build/iopc${EXE}"
+	"./build/iopc${EXE}" "$ISO" build/iop.bin
+fi
+
 if [ "${1:-}" = "rec" ]; then
 	du -sh port/src/rec
 	exit 0
 fi
 
-echo "==> Building standalone native PC port (build/PaRappa2${EXE})"
+if [ "${1:-}" = "native" ]; then
+	echo "==> Building standalone native-only PC port (build/PaRappa2_native${EXE})"
+	"$ODIN" build port/src -collection:ps="$PS_RECOMP" -define:COMMIT="$COMMIT" -define:NATIVE_ONLY=true -use-separate-modules -o:speed -out:"build/PaRappa2_native${EXE}"
+	copy_sdl_dll
+	echo "==> Build complete: build/PaRappa2_native${EXE}"
+	exit 0
+fi
+
+echo "==> Building dev PC port with the GS emulation (build/PaRappa2${EXE})"
 "$ODIN" build port/src -collection:ps="$PS_RECOMP" -define:COMMIT="$COMMIT" -use-separate-modules -o:speed -out:"build/PaRappa2${EXE}"
 
 copy_sdl_dll

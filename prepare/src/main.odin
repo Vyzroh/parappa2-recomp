@@ -1,8 +1,10 @@
 // PaRappa2Prepare — Windowless Easy Setup helper for RecompLauncher.
 //
 // Validates the player's legally dumped PaRappa the Rapper 2 (USA, SCUS_971.67)
-// PS2 disc image and statically recompiles EE + VU1 machine code locally into
-// {data}/Recomp/native.bin (zero external compiler required).
+// PS2 disc image and statically recompiles the EE machine code locally into
+// {data}/Recomp/native.bin (zero external compiler required). A default build
+// also compiles VU1 and the game's IOP sound modules (iop.bin); the native-only
+// release (-define:NATIVE_ONLY=true) does neither.
 //
 // Usage:
 //   PaRappa2Prepare --data <dir> --game=<path-to-iso>
@@ -14,6 +16,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:time"
+import iop "../../iop"
 import "ps:core"
 import "ps:core/disc"
 import "ps:recomp/mips"
@@ -25,10 +28,19 @@ PATCH_HASH :: #config(PATCH_HASH, "none")
 EXPECTED_SERIAL :: "SCUS-97167"
 EXPECTED_BOOT :: "SCUS_971.67"
 
+// Functions the recompiler cannot find by itself: the same list as `entries`
+// in tools/recomp.tsv. 0x11b610 is called only through a pointer.
+EE_ENTRIES :: "0x0011b610"
+
+// The game's library functions the port replaces: its sound (sound/sound.odin),
+// its pads, memory cards and disc (sys/: PAD_HOOKS, MC_HOOKS, CD_HOOKS),
+// its movie player (video/: MOVIE_PLAY), and its native renderer hooks (render/).
+// The same list as `hooks` in tools/recomp.tsv. The runner looks for this line
+// in build.txt, and runs the old way without it.
+EE_HOOKS :: "0x0013f4f8 0x0013f580 0x0013f728 0x0013f7b0 0x0015b2f0 0x0015b4d0 0x0015b550 0x0015b738 0x0015b8a0 0x0015b920 0x0015ba38 0x0015bac0 0x0015bd00 0x0015be38 0x0015bef0 0x0015bfb0 0x0015c1f0 0x0015c250 0x0015ecc0 0x0015f110 0x0015f780 0x0015f950 0x00160968 0x00160bf0 0x00160d70 0x00160fa8 0x00161218 0x00163708 0x00164408 0x00164908 0x00166bd8 0x001670e0 0x00167360 0x00167838 0x00167900 0x00167ae0 0x00167b78 0x00168150 0x00168338 0x001683f0 0x001684b0 0x001685e8 0x00168620 0x001686d8 0x00168840 0x00168960 0x00168b50 0x00168c88 0x00168e10 0x00168ff0 0x00169140 0x00169208 0x00169330 0x00169728 0x001719b0 0x00140ee0 0x0011feb0 0x0010efd0 0x0010f090 0x0010f1e0 0x0010f3c0 0x0010f140 0x001173a0 0x00104a90 0x00104d28 0x00159588 0x00159190 0x001231a0 0x0013dec8 0x0013dc50 0x0013ddc0 0x0013d648 0x0013d680 0x0013d6b8 0x0013d6f0 0x0013d728 0x0013d760 0x0013d7d0 0x0013dd48 0x0013dff0 0x0013e100 0x0013e210 0x0013e320 0x0013e5d0 0x0013eb30 0x0013ec20 0x0013f198 0x0010f540 0x0010f6c0 0x0010f6d8 0x0010f708 0x0010f738 0x001175d8 0x001140b8 0x001182b0 0x001023f8 0x001025b0 0x00103d30 0x00103e30 0x001027f8 0x00102ab0 0x00118628 0x00119158 0x00118000 0x00104930 0x00104f78 0x001050c0 0x00156308 0x00156500 0x001567a0 0x00145238 0x001458f0 0x00145ce8 0x00144388 0x00144608 0x001443c0 0x00148608 0x00148810 0x001489e0 0x00148bb0 0x0014eac8 0x0014ee90 0x00149498 0x00157180 0x00124130 0x00121cc0 0x00127998 0x00112f68 0x0014f9b8 0x00114210 0x00115468 0x00153400 0x001531c0 0x00152458 0x00151dd0 0x00153910 0x00153d50 0x001536c8 0x00154058 0x001541a8 0x00154ff0 0x001552e8 0x00150fb0 0x001519a0 0x00151a40 0x0011d128 0x0011d298 0x0011d428 0x0011d5c0 0x0011d778 0x0011e5a8 0x00145018 0x00156f50 0x00156ff8 0x00110008 0x00110460 0x00115630 0x0011b610 0x0011afb0 0x001195c8 0x00119848 0x00103f30 0x001189f0 0x00119bb8 0x0011ade0 0x0011b3f0 0x00119c50 0x00119e98 0x001100d0 0x00103938 0x00159f48 0x0015a020 0x0015a498 0x00158120 0x001582a0 0x001588e0 0x0014b458 0x0014b4e0 0x0014b538 0x0014b5a0 0x0014b638 0x00155628 0x00155760 0x00157dc8 0x0010ede0 0x00110de8 0x001534e8"
+
 DEFAULT_CONFIG_INI :: `[Video]
 scale = auto
-backend = Vulkan
-upscaler = linear
 fullscreen = false
 
 [Audio]
@@ -149,22 +161,26 @@ ensure_dir :: proc(path: string) {
 
 expected_build_stamp :: proc(allocator := context.allocator) -> string {
 	return fmt.aprintf(
-		"version=%s\ncommit=%s\npatch=%s\nnative_ver=%d\narch=%s\nboot=%s\n",
+		"version=%s\ncommit=%s\npatch=%s\nnative_ver=%d\narch=%s\nboot=%s\niop=%d\nhooks=%s\n",
 		PORT_VERSION,
 		core.COMMIT,
 		PATCH_HASH,
 		core.NATIVE_VERSION,
 		core.NATIVE_ARCH_NAME,
 		EXPECTED_BOOT,
+		0 if core.NATIVE_ONLY else iop.VERSION,
+		EE_HOOKS,
 		allocator = allocator,
 	)
 }
 
 already_prepared :: proc(data_dir: string) -> bool {
 	native_path, _ := filepath.join({data_dir, "Recomp", "native.bin"}, context.temp_allocator)
+	iop_path, _ := filepath.join({data_dir, "Recomp", "iop.bin"}, context.temp_allocator)
 	build_path, _ := filepath.join({data_dir, "Recomp", "build.txt"}, context.temp_allocator)
-	if !file_exists(native_path) || !file_exists(build_path) {
-		log_line("already_prepared: missing native.bin or build.txt under %s", data_dir)
+	// The native-only release has no IOP, so it has no iop.bin.
+	if !file_exists(native_path) || (!core.NATIVE_ONLY && !file_exists(iop_path)) || !file_exists(build_path) {
+		log_line("already_prepared: missing native.bin, iop.bin or build.txt under %s", data_dir)
 		return false
 	}
 	raw, err := os.read_entire_file(build_path, context.temp_allocator)
@@ -430,10 +446,11 @@ main :: proc() {
 
 	ensure_dir(stage_dir)
 	stage_native, _ := filepath.join({stage_dir, "native.bin"}, context.allocator)
+	stage_iop, _ := filepath.join({stage_dir, "iop.bin"}, context.allocator)
 	stage_build, _ := filepath.join({stage_dir, "build.txt"}, context.allocator)
 	stage_disc, _ := filepath.join({stage_dir, "disc.txt"}, context.allocator)
 
-	progress(0.40, "Statically recompiling EE and VU1 code")
+	progress(0.40, "Statically recompiling the game code")
 	t0 := time.now()
 	opts := mips.Options {
 		path   = "prepare",
@@ -443,8 +460,12 @@ main :: proc() {
 	opts.values["disc"] = game_path
 	opts.values["native_arch"] = core.NATIVE_ARCH_NAME
 	opts.values["native_out"] = stage_native
-	opts.values["native_vu"] = "true"
+	// The native-only runtime has no VU micro mode: the game's VU1 work is
+	// the port's renderer's, so no microprogram is compiled.
+	opts.values["native_vu"] = "false" if core.NATIVE_ONLY else "true"
 	opts.values["cycles_per_insn"] = "1"
+	opts.values["entries"] = EE_ENTRIES
+	opts.values["hooks"] = EE_HOOKS
 	opts.values["quiet"] = "true"
 	log_line("invoking r5900.generate -> %s", stage_native)
 	r5900.generate(opts)
@@ -456,6 +477,26 @@ main :: proc() {
 		fail_msg("recompiler did not produce native.bin (err=%v, size=%d)", native_err, native_sz)
 	}
 	log_line("r5900.generate finished in %.1f ms -> native.bin (%d bytes)", elapsed_ms, native_sz)
+
+	// The disc's sound modules run only on the IOP, which the native-only
+	// release does not have (the port plays the sound, sound/): no iop.bin.
+	if !core.NATIVE_ONLY {
+		progress(0.80, "Statically recompiling the sound modules")
+		t1 := time.now()
+		iop_st, iop_err := iop.write(game_path, core.NATIVE_ARCH_NAME, stage_iop)
+		if iop_err != "" {
+			_ = os.remove_all(stage_dir)
+			fail_msg("could not recompile the sound modules: %s", iop_err)
+		}
+		log_line(
+			"iop.write finished in %.1f ms -> iop.bin (%d bytes, %d functions, %d import stubs, %d text words no function reaches)",
+			time.duration_milliseconds(time.since(t1)),
+			iop_st.bytes,
+			iop_st.functions,
+			iop_st.stubs,
+			iop_st.unreached,
+		)
+	}
 
 	progress(0.90, "Finalizing setup")
 	stamp := expected_build_stamp(context.temp_allocator)

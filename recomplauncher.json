@@ -55,12 +55,10 @@
         }
       ],
       "ensure": {
-        "Video/backend": "Vulkan"
+        "Video/scale": "auto"
       },
       "new": {
         "Video/scale": "auto",
-        "Video/backend": "Vulkan",
-        "Video/upscaler": "linear",
         "Video/fullscreen": "false",
         "Audio/muted": "false",
         "Audio/volume": "100"
@@ -76,7 +74,7 @@
       "id": "scale",
       "group": "Display",
       "label": "Internal Resolution",
-      "help": "Internal PS2 Graphics Synthesizer rendering scale (Vulkan). Auto picks 3x, or a lower scale on integrated graphics to hold full speed.",
+      "help": "Internal rendering resolution. Auto picks 3x, or a lower scale on integrated graphics to hold full speed.",
       "choices": [
         { "label": "Auto (recommended)", "set": { "Video/scale": "auto" } },
         { "label": "1x Native (640x448)", "set": { "Video/scale": "1" } },
@@ -87,32 +85,6 @@
       ],
       "defaults": {
         "Video/scale": "auto"
-      }
-    },
-    {
-      "id": "backend",
-      "group": "Display",
-      "label": "Graphics Backend",
-      "help": "Vulkan is recommended for full-speed upscaled rendering. Software uses the accurate CPU GS renderer on up to four processor cores.",
-      "choices": [
-        { "label": "Vulkan", "set": { "Video/backend": "Vulkan" } },
-        { "label": "Software", "set": { "Video/backend": "Software" } }
-      ],
-      "defaults": {
-        "Video/backend": "Vulkan"
-      }
-    },
-    {
-      "id": "upscaler",
-      "group": "Display",
-      "label": "Upscaler (Vulkan)",
-      "help": "Choose linear filtering or AMD FidelityFX Super Resolution 1 (EASU + RCAS).",
-      "choices": [
-        { "label": "Linear", "set": { "Video/upscaler": "linear" } },
-        { "label": "AMD FSR 1", "set": { "Video/upscaler": "fsr1" } }
-      ],
-      "defaults": {
-        "Video/upscaler": "linear"
       }
     },
     {
@@ -132,7 +104,7 @@
       "id": "audio",
       "group": "Audio",
       "label": "Audio Output",
-      "help": "Enable or mute 48 kHz stereo SPU2 audio output.",
+      "help": "Enable or mute the game's 48 kHz stereo audio.",
       "choices": [
         { "label": "Enabled", "set": { "Audio/muted": "false" } },
         { "label": "Muted", "set": { "Audio/muted": "true" } }
@@ -159,8 +131,7 @@
     }
   ],
   "looks": {
-    "graphics_key": "Video/backend",
-    "in": "main"
+    "graphics": "vulkan"
   },
   "saves": [
     "{data}/Cards"

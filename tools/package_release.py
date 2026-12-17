@@ -9,8 +9,13 @@ Produces:
 Every archive places `recomplauncher.json` at the top level alongside the
 zero-game-data portable binaries (`PaRappa2Runner`, `PaRappa2Prepare`,
 `SDL2.dll` on Windows) and `LICENSE`. Strictly excludes any disc image,
-PS2 ELF/IRX, generated game code (`port/src/rec/`, `native.bin`), or
-standalone `PaRappa2.exe` built with embedded game code.
+PS2 ELF/IRX, generated game code (`port/src/rec/`, `native.bin`, `iop.bin`),
+or standalone `PaRappa2.exe` built with embedded game code.
+
+The release is native only: `./setup.sh launcher` builds both programs with
+-define:NATIVE_ONLY=true (no emulated GS, VU, DMA, GIF, IPU, IOP or
+interpreter), and it needs no iop.bin. The packager refuses a runner that
+still has the GS in it.
 
 Usage:
     python tools/package_release.py --version 0.1.0
@@ -44,6 +49,7 @@ FORBIDDEN_NAMES = {
     "local.tsv",
     "config.ini",
     "native.bin",
+    "iop.bin",
     "parappa2.exe",
     "parappa2",
 }
@@ -73,6 +79,25 @@ def validate_manifest(skip_remote_schema: bool = False) -> None:
             raise RuntimeError(f"Could not fetch RecompLauncher schema: {last_err}")
         jsonschema.validate(instance=manifest, schema=schema)
         print("  Schema check: PASS (against official recomplauncher.schema.json)")
+
+
+# Text only the emulated GS path of the runtime compiles in (inside
+# `when !core.NATIVE_ONLY`): a NATIVE_ONLY build must not contain it.
+EMULATION_MARKERS = (
+    b"gs: Vulkan renderer unavailable",
+    b"ps2: no native code, interpreting everything",
+)
+
+
+def audit_native_only(path: Path) -> None:
+    data = path.read_bytes()
+    for marker in EMULATION_MARKERS:
+        if marker in data:
+            raise RuntimeError(
+                f"{path.name} is not a NATIVE_ONLY build (it contains {marker.decode()!r}); "
+                "run `./setup.sh launcher`, which builds the release native only."
+            )
+    print(f"  Native-only : PASS ({path.name}, no emulated GS or interpreter linked)")
 
 
 def audit_archive_entries(entries: list[str]) -> None:
@@ -138,6 +163,9 @@ def main() -> int:
     validate_manifest(skip_remote_schema=args.skip_schema)
 
     files = collect_release_files()
+    for src, arc in files:
+        if arc.startswith(("PaRappa2Runner", "PaRappa2Prepare")):
+            audit_native_only(src)
     audit_archive_entries([arc for _, arc in files])
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)

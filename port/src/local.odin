@@ -9,6 +9,7 @@ import "ps:core"
 
 Local :: struct {
 	root, image, cards: string,
+	iop: string, // the IOP modules' machine code, "" when it was not built
 }
 
 @(private = "file")
@@ -96,6 +97,11 @@ local_read :: proc() -> (l: Local) {
 		os.exit(1)
 	}
 
+	// The sound modules' code, built by setup.sh beside the executable, for
+	// PS_SOUND=old. Without it the runtime interprets them.
+	l.iop, _ = filepath.join({exe_dir, "iop.bin"}, context.allocator)
+	if !file_exists(l.iop) {l.iop = ""}
+
 	// Memory card directory: <root>/.local/cards
 	l.cards, _ = filepath.join({l.root, ".local", "cards"}, context.allocator)
 	if merr := os.make_directory_all(l.cards); merr != nil && !(merr == .Exist && os.is_dir(l.cards)) {
@@ -109,6 +115,14 @@ settings_apply_port :: proc(l: Local) {
 	if _, set := os.lookup_env("PS_SCREENSHOT_DIR", context.temp_allocator); !set {
 		shots_dir, _ := filepath.join({l.root, "screenshots"}, context.temp_allocator)
 		_ = os.set_env("PS_SCREENSHOT_DIR", shots_dir)
+	}
+	// A rhythm game wants little sound queued: 40 ms (the runtime's Windows
+	// default is 80), and the game told the position heard 40 ms back, so a
+	// tap on the beat as heard lands a little after it, where the judge
+	// rewards it (stage 8 autoplay sweep). Either can be set in the
+	// environment.
+	for d in ([][2]string{{"PS_AUDIO_LATENCY", "40"}, {"PS_AUDIO_OFFSET", "0"}}) {
+		if _, set := os.lookup_env(d[0], context.temp_allocator); !set {_ = os.set_env(d[0], d[1])}
 	}
 	if core.env("COMPAT") != "1" && !core.settings_apply(l.root) {
 		os.exit(1)

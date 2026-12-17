@@ -13,9 +13,33 @@
   - `.mfifo`: `0x01c90000` (size `0x00010000`)
 - **IOP Modules (`IRX/`):** `MCMAN.IRX`, `MODHSYN.IRX`, `MODMIDI.IRX`, `SDRDRV.IRX`, `TAPCTRL.IRX`, `WAVE2PS2.IRX`
 
+## The Native Release
+
+The release build (`./setup.sh launcher`, `-define:NATIVE_ONLY=true`) links no Graphics Synthesizer, DMA, VIF, VU1, IOP or SPU2 code. The port's own code takes the game's calls instead:
+
+- **Renderer (`render/`):** hooks `prlib`'s draw functions and draws with Vulkan 1.3. Models are decoded from the game's SPM data once, at load time, and cached; per-frame work reads only the game's live state (matrices, skinned vertices, texture uploads).
+- **Sound (`sound/`):** replaces `WP2Ctrl` (streams) and `TapCt` (sample banks) with a native 48 kHz mixer.
+- **Timing:** the vblank is an event that fires where the game waits for it, so a frame is never shorter than one NTSC frame and a late frame does not shift the game's clock.
+
+## Rhythm Timing and Audio Latency
+
+The game judges each tap against the music stream's reported position (`WP2Ctrl(WP2_GETTIME)`, 187.5 units a second; see `src/main/cdctrl.c` in the decompilation). That position is the sound being mixed, and the speakers play it later by the length of the host's audio queue. With the runtime's Windows default of 80 ms, the judge ran 60–95 ms ahead of what the player heard, so taps had to be pressed early.
+
+The port now queues 40 ms (`PS_AUDIO_LATENCY`) and, whenever an audio device is open, reports the position `PS_AUDIO_LATENCY + PS_AUDIO_OFFSET` ms behind the mix (`sound/stream.odin`). Headless test runs open no device and are unchanged.
+
+`PS_AUTOPLAY=<frames>` (`port/src/autoplay.odin`) plays PaRappa's part from the chart in memory (`mbar_req_str` at `0x1c5e110`, `mbar_ctrl_time` at `gp - 0x756c`), with every press shifted by that many frames. Stage 8 final scores: −3 frames 0 (stage failed), −1 2120, 0 2413, **+1 9357**, +2 5391, +3 1551, no input 0. The judge rewards presses read slightly after the cue and punishes early ones. On a PS2 and TV the sound reached the player a little after that position, too. So the default offset is `0`: a tap on the beat as heard lands about 15 ms after the cue, where it scores best.
+
+## Stage 8 Performance
+
+Stage 8 needed 15–18.5 ms of CPU work a frame and dipped to 54 FPS. Three causes, all fixed with screenshots byte-identical:
+
+1. A background effect (the menderer copy, `render/title.odin`) uploaded a 256×128 CT32 picture each frame but writes only rows 16–95. The lyric font is stored in the page row after them (`dbp + 0x180`), so the whole-picture upload made the font stale and it was decoded again every frame. Only rows 0–95 are stored now.
+2. Odin checks every array index with a call. The guest memory reader (`rd32`) now does one range check for its four bytes, and loops whose indices are in range by construction use `#no_bounds_check`.
+3. The effect's bilinear blend is integer math. With 4-bit weights, every step of the float form is a multiple of 1/256, so the integer result is exact.
+
 ## PS2 Hardware Fixes Required
 
-All five fixes live in `patches/ps-recomp-parappa2.patch` against `ps-recomp` commit `f2b19bfe247f2da5611dd342209f8622df1d9ab1`:
+These fixes, used by the developer build's emulated path, live in `patches/ps-recomp-parappa2.patch` against `ps-recomp` commit `f2b19bfe247f2da5611dd342209f8622df1d9ab1`:
 
 ### 1. IOP `cdvdman` Streaming API (`WAVE2PS2.IRX`)
 *PaRappa the Rapper 2*'s custom IOP audio streamer (`WAVE2PS2.IRX`) reads `.WP2` music and voice tracks using the PS2 `cdvdman` streaming exports (`sceCdStInit`, `sceCdStRead`, `sceCdStSeek`, `sceCdStSeekF`, `sceCdStStart`, `sceCdStStat`, `sceCdStStop`, `sceCdStPause`, `sceCdStResume`). Implementing these in `ps2/iop/cdvdman.odin` enables full 48 kHz stereo music and vocals through SPU2.

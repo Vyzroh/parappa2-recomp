@@ -16,7 +16,7 @@ A native PC static recompilation port of ***PaRappa the Rapper 2 (USA) (En,Ja)**
 This project ships a full [**RecompLauncher**](https://recomplauncher.com) integration (`recomplauncher.json`):
 
 - **Windowless Easy Setup (`PaRappa2Prepare`):** Validates your `SCUS-97167` disc image and statically recompiles all 2,766 EE functions + VU1 microcode locally into `{data}/Recomp/native.bin` in under a second — **no external compiler required** and **no 4.3 GB ISO duplication**.
-- **In-Launcher & Big Picture Settings:** Configure Internal Resolution (`Auto`, `1×`–`6×`), Graphics Backend (`Vulkan` / `Software`), Upscaler (`Linear` / `AMD FSR 1`), Display Mode (`Windowed` / `Fullscreen`, or press `F11` / `Alt+Enter` anytime), Audio Output (`Enabled` / `Muted`), and Master Volume (`0`–`100%`) directly inside RecompLauncher.
+- **In-Launcher & Big Picture Settings:** Configure Internal Resolution (`Auto`, `1×`–`6×`), Display Mode (`Windowed` / `Fullscreen`, or press `F11` / `Alt+Enter` anytime), Audio Output (`Enabled` / `Muted`), and Master Volume (`0`–`100%`) directly inside RecompLauncher.
 - **Recomp Achievements:** Integrates the [RecompAchievements](https://github.com/elripalda/RecompAchievements) SDK (`ps2` EE RAM reader, 60 Hz vblank polling) for achievements, Beaten/Mastered tracking, leaderboards, and rich presence. Acts as a zero-overhead no-op outside RecompLauncher.
 - **Portable Data Layout:** All saves (`{data}/Cards`), settings (`{data}/config.ini`), recompiled binaries (`{data}/Recomp`), diagnostic logs (`{data}/Logs/prepare.log` & `{data}/Logs/runner.log`), screenshots, and cache live strictly under `{data}` so updates never wipe your saves or recompiled setup.
 
@@ -26,7 +26,7 @@ This project ships a full [**RecompLauncher**](https://recomplauncher.com) integ
 2. Run **Easy Setup** and select your legally dumped USA (`SCUS-97167`) `.iso` (or `.bin`/`.cue`) file directly (do not select a `.zip`/`.7z`/`.chd` archive or a mounted virtual drive folder). Keep your disc image in place afterward, as audio/video streams from it during gameplay.
 3. **Troubleshooting:**
    - Diagnostic logs are written automatically to `recompdata/Logs/prepare.log` (Easy Setup) and `recompdata/Logs/runner.log` (Game Launch).
-   - **Low frame rate or crackling audio (integrated / older AMD Radeon graphics):** set **Internal Resolution** to **Auto** (or `1×` / `2×`) in the game's settings, and update your graphics driver (AMD Adrenalin `24.12.1` or newer adds the Vulkan pixel-interlock feature the renderer runs fastest with). `runner.log` names the GPU, its driver, and the resolution scale in use. Audio slows down with the frame rate, so restoring full speed also clears the distortion.
+   - **Low frame rate (integrated or older graphics):** set **Internal Resolution** to **Auto** (or `1×` / `2×`) in the game's settings and update your graphics driver. The renderer needs Vulkan 1.3; if your GPU lacks a feature it needs, `runner.log` names the missing feature, the GPU and its driver.
    - If Play fails with *"disc image not found"* after Easy Setup already finished, open the game's **Manage → Launch Options** in RecompLauncher and clear any saved `--disc ...` folder argument, then press **Play**.
    - To test manually from Command Prompt inside the installed game folder (Windows), quote paths and point `--user-dir` at `recompdata`:
      ```bat
@@ -36,15 +36,15 @@ This project ships a full [**RecompLauncher**](https://recomplauncher.com) integ
 ## Verified Status
 
 - **Static Recompilation:** Full `SCUS_971.67` EE `.text` (`0x00100000`–`0x00185394`) and VU `.vutext` (`0x001853a0`–`0x00187bf0`) compiled to native x86-64 via Odin.
-- **Graphics:** Vulkan hardware renderer (default `3×` internal resolution, `1920×1344` / `4K` capable; **Auto** drops to `2×` / `1×` on integrated graphics) and multi-threaded software fallback (`PS_SW=1`), with accurate CLUT palettes, depth-of-field blur, and clean Z-buffer handling.
-- **Audio:** Full 48 kHz stereo SPU2 output via native IOP emulation of `WAVE2PS2.IRX`, `TAPCTRL.IRX`, `SDRDRV.IRX`, `MODHSYN.IRX`, and `MODMIDI.IRX` streaming `.WP2`/`.INT` audio directly from the disc image.
-- **Gameplay:** Verified through boot/logos, Title Screen, Save System File / Memory Card creation, City Hall overworld, Mode Select, Stage 1 intro cutscene, and Boxy Boy's rhythm tutorial & Beard Burger stage with zero unimplemented calls (`unimplemented: []`) and zero fatal errors.
+- **Graphics:** A native Vulkan renderer draws the game's scenes directly from its own draw calls. There is no PS2 Graphics Synthesizer emulation in the release. Internal Resolution is up to `6×` (4K-class); **Auto** drops to `2×` / `1×` on integrated graphics. 60 FPS at full speed.
+- **Audio:** A native 48 kHz stereo mixer plays the game's sound banks, voices and `.WP2`/`.INT` streams directly from the disc image. There is no IOP or SPU2 emulation in the release. Only 40 ms of sound is queued, and the game judges taps against the part of the song being heard, so taps land on the beat as you hear it.
+- **Gameplay:** Automated runs through stages 1–8, the title movie, and memory card save and load, with zero unimplemented calls and zero fatal errors. The Stage 1 test play scores the same as on the PS2 path.
 
 ## Prerequisites
 
 - **Git** (Git Bash / MSYS2 on Windows)
 - **[Odin](https://odin-lang.org/)** (`dev-2026-12` or newer; either in `PATH` or extracted under `.tools/odin/dist/odin.exe`)
-- **Vulkan-capable GPU** (or set `PS_SW=1` for software GS rendering)
+- **Vulkan 1.3-capable GPU** (the developer build also has a software GS renderer, `PS_SW=1`, for testing)
 - Your own dumped ***PaRappa the Rapper 2 (USA)*** PS2 `.iso` (`SCUS_971.67`)
 
 ## Quick Start
@@ -67,6 +67,8 @@ This project ships a full [**RecompLauncher**](https://recomplauncher.com) integ
 
 ### Optional Runtime Settings
 
+Most of these apply to the developer build (`./setup.sh`, which still has the GS emulation in it). The RecompLauncher release (`./setup.sh launcher`) renders natively only: it has no Software GS, no GS upscaler (`PS_UPSCALER`) and no `PS_SW`. The audio and FPS settings below work in both.
+
 Override defaults in `settings.tsv` or via environment variables:
 
 | Variable | Default | Description |
@@ -77,6 +79,9 @@ Override defaults in `settings.tsv` or via environment variables:
 | `PS_BANDS` | *(auto)* | Software GS worker threads (default: one per CPU core, up to four) |
 | `PS_OVERLAP` | `1` | Set `0` to turn off the exact primitive-overlap test on GPUs without pixel interlock (diagnostic) |
 | `PS_DISC` | *(auto)* | Explicit path to your PS2 ISO dump |
+| `PS_AUDIO_LATENCY` | `40` | Sound queued ahead of the speakers, in ms (`20`–`250`). Lower is snappier; raise it if you hear crackles |
+| `PS_AUDIO_OFFSET` | `0` | Extra tap-timing calibration in ms (`-100`–`200`): raise it if you have to tap early (e.g. Bluetooth audio), lower it if late |
+| `PS_FPS` | `0` | Set `1` to start with the frame-rate readout on (`F3` toggles it) |
 
 Memory card saves are stored locally in `.local/cards/`.
 
@@ -101,6 +106,7 @@ Memory card saves are stored locally in `.local/cards/`.
 | `Q` / `W` | L1 / R1 |
 | `1` / `2` | L2 / R2 |
 | `Enter` / `Right Shift` | Start / Select |
+| `F3` | Show / hide FPS, frame time, jitter and hitch count in the window title |
 | `F9` | Save PNG screenshot (`screenshots/` or `{data}/Screenshots`) |
 | `F11` / `Alt+Enter` | Toggle borderless fullscreen |
 
@@ -112,9 +118,11 @@ Run the automated 4,900-frame headless smoke test (checks title screen, overworl
 ./tests/smoke.sh
 ```
 
+`tests/golden.sh all` runs the golden checks (Stage 1 score, title movie, memory card save and load) and prints a hash for every screenshot and the audio. `SMOKE_BIN` / `GOLDEN_BIN=build/PaRappa2_native.exe` (from `./setup.sh native`) test the release's native-only code. `PS_AUTOPLAY=<frames>` plays PaRappa's part from the game's own chart, shifted by that many frames, for timing tests.
+
 ## Framework Patches (`patches/ps-recomp-parappa2.patch`)
 
-Four targeted PS2 hardware accuracy fixes are applied cleanly on top of `ps-recomp` (`f2b19bfe`):
+The patch applies on top of `ps-recomp` (`f2b19bfe`). It adds the native-only build (`-define:NATIVE_ONLY=true`, no GS/DMA/VIF/VU1/IOP/SPU2 code linked), frame-driven vblank timing, the audio latency and heard-position settings, the `F3` frame-rate readout, and these PS2 hardware accuracy fixes used by the developer build:
 
 1. **IOP `cdvdman` streaming functions (`ps2/iop/cdvdman.odin`)** — Implemented `sceCdStInit` (#56), `sceCdStRead` (#57), `sceCdStSeek`/`sceCdStSeekF` (#58/#77), `sceCdStStart` (#59), `sceCdStStat` (#60), `sceCdStStop` (#61), `sceCdStPause`/`sceCdStResume` (#67/#68) required by `WAVE2PS2.IRX`.
 2. **DMAC stall control (`ps2/dma/dma.odin`, `ps2/bus.odin`)** — Implemented `D_CTRL.STD == 1` (`VIF1` drain stall on `refs` ID 4 against `D_STADR`, setting `D_STAT.SIS` bit 13) and `stall_resume()` on `fromSPR` `D_STADR` updates and EE writes to `D_STADR`/`D_CTRL`, required by `prlib`'s `PrDmaQueue`.

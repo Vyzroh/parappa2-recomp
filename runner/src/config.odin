@@ -9,6 +9,9 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import sound "../../sound"
+import sys "../../sys"
+import video "../../video"
 import "ps:core"
 
 Runner_Config :: struct {
@@ -16,11 +19,17 @@ Runner_Config :: struct {
 	data_dir: string,
 	disc:     string,
 	native:   string,
+	// The port plays the sound (sound/); else the disc's own sound modules do,
+	// from iop, their machine code, or interpreted when that is "".
+	sound:    bool,
+	sys:      bool, // the pads, cards and disc are the port's (sys/)
+	video:    bool, // the movie is the port's (video/)
+	render:   bool, // native renderer hooks present (render/)
+	iop:      string,
 	cards:    string,
 	// Resolved settings (empty = leave env default)
 	scale:      string,
-	backend:    string, // "Vulkan" or "Software"
-	upscaler:   string, // "linear" or "fsr1"
+	backend:    string, // read from an old config.ini only, to say once that it is ignored
 	fullscreen: string, // "true" or "false"
 	muted:      string, // "true" or "false"
 	volume:     string, // "0".."100"
@@ -205,8 +214,6 @@ load_ini :: proc(path: string, cfg: ^Runner_Config) {
 			cfg.scale = strings.clone(val)
 		case "Video/backend":
 			cfg.backend = strings.clone(val)
-		case "Video/upscaler":
-			cfg.upscaler = strings.clone(val)
 		case "Video/fullscreen":
 			cfg.fullscreen = strings.clone(val)
 		case "Audio/muted":
@@ -239,7 +246,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	}
 
 	// Track explicit CLI overrides so they beat config.ini, and inspect --disc/--game candidates safely.
-	cli_scale, cli_backend, cli_upscaler, cli_fullscreen, cli_muted, cli_volume: string
+	cli_scale, cli_fullscreen, cli_muted, cli_volume: string
 	disc_args := make([dynamic]string, context.temp_allocator)
 
 	args := os.args[1:]
@@ -267,16 +274,6 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 			if next_ok {i += 1; cli_scale = args[i]}
 		case strings.has_prefix(a, "--scale="):
 			cli_scale = a[len("--scale="):]
-		case a == "--backend":
-			if next_ok {i += 1; cli_backend = args[i]}
-		case strings.has_prefix(a, "--backend="):
-			cli_backend = a[len("--backend="):]
-		case a == "--sw":
-			cli_backend = "Software"
-		case a == "--upscaler":
-			if next_ok {i += 1; cli_upscaler = args[i]}
-		case strings.has_prefix(a, "--upscaler="):
-			cli_upscaler = a[len("--upscaler="):]
 		case a == "--fullscreen":
 			cli_fullscreen = "true"
 		case a == "--windowed":
@@ -341,8 +338,12 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	load_ini(ini_path, &cfg)
 
 	if cli_scale != "" {cfg.scale = cli_scale}
-	if cli_backend != "" {cfg.backend = cli_backend}
-	if cli_upscaler != "" {cfg.upscaler = cli_upscaler}
+	// The release renders natively only (no Vulkan GS, no Software GS, no
+	// upscaler choice): an old config.ini's Video/backend and Video/upscaler
+	// do not select anything. Say so once.
+	if cfg.backend != "" && !strings.equal_fold(cfg.backend, "vulkan") {
+		runner_log("config.ini Video/backend=%s is ignored: this build renders natively only", cfg.backend)
+	}
 	if cli_fullscreen != "" {cfg.fullscreen = cli_fullscreen}
 	if cli_muted != "" {cfg.muted = cli_muted}
 	if cli_volume != "" {cfg.volume = cli_volume}
@@ -459,6 +460,53 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 		os.exit(2)
 	}
 	runner_log("resolved native=%q", cfg.native)
+	// The game's calls reach the port's sound only in code built for it, which
+	// build.txt says (prepare's EE_HOOKS).
+	stamp, _ := filepath.join({filepath.dir(cfg.native), "build.txt"}, context.temp_allocator)
+	built, _ := os.read_entire_file(stamp, context.temp_allocator)
+	cfg.sound = !sound.old()
+	if cfg.sound && !strings.contains(string(built), "\nhooks=0x") {
+		runner_log("native.bin is from an older setup: the disc's sound modules play; run Easy Setup again")
+		cfg.sound = false
+	}
+	// The pads, cards and disc too (sys/), from the first hook they added:
+	// scePadInit.
+	cfg.sys = cfg.sound && !sys.old() && strings.contains(string(built), " 0x0015b2f0 ")
+	if cfg.sound && !sys.old() && !cfg.sys {
+		runner_log("native.bin is from an older setup: the pads, cards and disc go through the second processor; run Easy Setup again")
+	}
+	// The movie too (video/), from its hook: movie_play.
+	cfg.video = cfg.sys && !video.old() && strings.contains(string(built), " 0x00140ee0")
+	if cfg.sys && !video.old() && !cfg.video {
+		runner_log("native.bin is from an older setup: the movie plays through the game's movie code; run Easy Setup again")
+	}
+	cfg.render = cfg.video && strings.contains(string(built), " 0x00145238")
+	if cfg.video && !cfg.render && core.env("RENDER") != "" && core.env("RENDER") != "gs" {
+		runner_log("native.bin is from an older setup: native renderer hooks unavailable; run Easy Setup again")
+	}
+	when core.NATIVE_ONLY {
+		// No IOP, no GS and no interpreter in this build: a native.bin from an
+		// older setup (without the port's hooks) cannot run, and there is no
+		// iop.bin to fall back on.
+		if !cfg.render {
+			runner_log("FATAL(exit 2): native.bin is from an older setup (no render hooks); run Easy Setup again")
+			close_runner_log()
+			fmt.eprintln("parappa2: the recompiled files are from an older setup. Run Easy Setup again in RecompLauncher.")
+			os.exit(2)
+		}
+	} else {
+		if !cfg.sound {
+			cfg.iop, _ = filepath.join({filepath.dir(cfg.native), "iop.bin"}, context.allocator)
+			if ok, i_err := file_readable(cfg.iop); !ok {
+				runner_log("no iop.bin beside native.bin (%v): the sound modules run interpreted", i_err)
+				cfg.iop = ""
+			}
+		}
+	}
+	runner_log("sound: %s", "native" if cfg.sound else "the disc's modules")
+	runner_log("pads, cards, disc: %s", "native" if cfg.sys else "through the second processor")
+	runner_log("movie: %s", "native" if cfg.video else "the game's movie code")
+	runner_log("render: %s", "native" if core.NATIVE_ONLY else (core.env("RENDER") if cfg.render && core.env("RENDER") != "" else "gs"))
 
 	// Ensure user data directories live strictly under {data}.
 	for sub in ([]string{"Cards", "Logs", "Cache", "Screenshots"}) {
@@ -488,18 +536,6 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 		set_env_if_unset("PS_SCALE", cfg.scale)
 	}
 
-	if strings.equal_fold(cfg.backend, "software") || strings.equal_fold(cfg.backend, "sw") {
-		set_env_if_unset("PS_SW", "1")
-	} else {
-		set_env_if_unset("PS_SW", "0")
-	}
-
-	if strings.equal_fold(cfg.upscaler, "fsr1") {
-		set_env_if_unset("PS_UPSCALER", "fsr1")
-	} else {
-		set_env_if_unset("PS_UPSCALER", "linear")
-	}
-
 	if strings.equal_fold(cfg.fullscreen, "true") || cfg.fullscreen == "1" {
 		set_env_if_unset("PS_FULLSCREEN", "1")
 	} else {
@@ -523,12 +559,10 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 	}
 
 	runner_log(
-		"settings: PS_SCALE=%s PS_SW=%s PS_UPSCALER=%s PS_FULLSCREEN=%s PS_MUTE=%s PS_VOLUME=%s",
-		core.env("PS_SCALE"),
-		core.env("PS_SW"),
-		core.env("PS_UPSCALER"),
-		core.env("PS_FULLSCREEN"),
-		core.env("PS_MUTE"),
-		core.env("PS_VOLUME"),
+		"settings: PS_SCALE=%s PS_FULLSCREEN=%s PS_MUTE=%s PS_VOLUME=%s",
+		os.get_env("PS_SCALE", context.temp_allocator),
+		os.get_env("PS_FULLSCREEN", context.temp_allocator),
+		os.get_env("PS_MUTE", context.temp_allocator),
+		os.get_env("PS_VOLUME", context.temp_allocator),
 	)
 }
