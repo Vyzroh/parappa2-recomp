@@ -18959,10 +18959,10 @@ index a48a70e..f17bbbd 100644
  }
 diff --git a/ps2/host/fpshud.odin b/ps2/host/fpshud.odin
 new file mode 100644
-index 0000000..746fed2
+index 0000000..09e7718
 --- /dev/null
 +++ b/ps2/host/fpshud.odin
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,136 @@
 +// Frame-pacing readout in the window title. PS_FPS=1 turns it on at start;
 +// F3 toggles it. Twice a second the title shows, over the last half second:
 +// the presented frame rate and speed against NTSC's 59.94 Hz, the frame
@@ -18976,6 +18976,7 @@ index 0000000..746fed2
 +import "core:math"
 +import "core:strings"
 +import "core:time"
++import "ps:core"
 +import sdl "vendor:sdl2"
 +
 +@(private)
@@ -18996,7 +18997,23 @@ index 0000000..746fed2
 +	work_max:  f64,
 +	t0:        time.Tick, // first frame end in this readout
 +	hitches:   int,
++	// The whole session, for the summary at exit (session_summary).
++	s_frames:  int,
++	s_time:    f64, // ms of frame intervals
++	s_work:    f64,
++	s_present: f64,
++	s_over:    int, // intervals over 17.5 ms (a missed 60 Hz frame)
++	s_worst:   f64,
++	s_hist:    [HUD_BINS]int, // intervals, HUD_BIN_MS wide
++	s_present_ms: f64, // this frame's scanout and present
++	s_dry:     int,
++	s_dry_last: int,
 +}
++
++@(private)
++HUD_BINS :: 400
++@(private)
++HUD_BIN_MS :: 0.5
 +
 +hud_init :: proc(title: cstring, on: bool) {
 +	hud.title = strings.clone(string(title))
@@ -19030,6 +19047,15 @@ index 0000000..746fed2
 +	if hud.end == {} {return}
 +	iv := time.duration_milliseconds(time.tick_diff(hud.end, now))
 +	if iv > HUD_HITCH_MS {hud.hitches += 1}
++	hud.s_frames += 1
++	hud.s_time += iv
++	hud.s_work += hud.work_ms
++	hud.s_present += hud.s_present_ms
++	if iv > 17.5 {hud.s_over += 1}
++	hud.s_worst = max(hud.s_worst, iv)
++	hud.s_hist[clamp(int(iv / HUD_BIN_MS), 0, HUD_BINS - 1)] += 1
++	// The queue's dry count is cleared by STATS lines: count its rises.
++	if d := core.audio.stats.dry; d >= hud.s_dry_last {hud.s_dry += d - hud.s_dry_last; hud.s_dry_last = d} else {hud.s_dry += d; hud.s_dry_last = d}
 +	if !hud.on || win == nil {return}
 +	if hud.t0 == {} {hud.t0 = hud.end}
 +	hud.n += 1
@@ -19048,6 +19074,30 @@ index 0000000..746fed2
 +		hud.title, fps, fps * 1001 / 60000, avg, hud.worst, jit, hud.work_sum / n, hud.work_max, hud.hitches)
 +	sdl.SetWindowTitle(win, t)
 +	hud_reset()
++}
++
++// Time spent in the frame's scanout and present (vblank_frame), ms.
++hud_present :: proc(ms: f64) {hud.s_present_ms = ms}
++
++// A line on how the session ran, for runner.log: frames, average FPS, frame
++// interval average / 99th percentile / worst, frames over a 60 Hz frame and
++// over 25 ms, CPU work and present time per frame, audio dropouts. "" with
++// no paced frames (headless).
++session_summary :: proc() -> string {
++	n := hud.s_frames
++	if n == 0 {return ""}
++	pct := proc(q: f64) -> f64 {
++		want := int(f64(hud.s_frames) * q)
++		acc := 0
++		for c, i in hud.s_hist {
++			acc += c
++			if acc > want {return f64(i + 1) * HUD_BIN_MS}
++		}
++		return f64(HUD_BINS) * HUD_BIN_MS
++	}
++	f := f64(n)
++	return fmt.tprintf("session: %d frames, %.1f FPS average, frame %.2f ms avg / %.1f ms 99th pct / %.0f ms worst, %d (%.1f%%) over 17.5 ms, %d over 25 ms, work %.2f ms, present %.2f ms, audio ran dry %d times",
++		n, 1000 * f / max(hud.s_time, 1), hud.s_time / f, pct(0.99), hud.s_worst, hud.s_over, 100 * f64(hud.s_over) / f, hud.hitches, hud.s_work / f, hud.s_present / f, hud.s_dry)
 +}
 diff --git a/ps2/host/pace_other.odin b/ps2/host/pace_other.odin
 new file mode 100644
@@ -19127,7 +19177,7 @@ index 0000000..366faa2
 +	for time.tick_diff(time.tick_now(), last) > 0 {intrinsics.cpu_relax()}
 +}
 diff --git a/ps2/host/platform.odin b/ps2/host/platform.odin
-index 8d77fee..4d7a1db 100644
+index 8d77fee..5323e57 100644
 --- a/ps2/host/platform.odin
 +++ b/ps2/host/platform.odin
 @@ -6,6 +6,7 @@ package ps2_host
@@ -19419,7 +19469,7 @@ index 8d77fee..4d7a1db 100644
  		return
  	}
  	input_poll()
-@@ -314,14 +424,26 @@ vblank_frame :: proc() {
+@@ -314,14 +424,28 @@ vblank_frame :: proc() {
  		core.net_hash(xxhash.XXH3_64_with_seed(iop.iop_hle, xxhash.XXH3_64_with_seed(iop.iop_ram, xxhash.XXH3_64_default(mem.ram))))
  	}
  	audio_frame(vblank, !rerun, audio_host_speed())
@@ -19434,7 +19484,9 @@ index 8d77fee..4d7a1db 100644
  	// PRESENT: the readout to gs.screen and the window's upload and present.
  	pt := cpu.prof_start()
 -	w, h := gs.scanout()
++	t_scan := time.tick_now()
 +	w, h := scanout(!rerun)
++	if !core.headless {hud_present(time.duration_milliseconds(time.tick_since(t_scan)))}
  	shown = {w, h}
 -	if w > 0 && h > 0 && !core.headless && !hw && !rerun {
 +	if screenshot_req {
@@ -19451,7 +19503,7 @@ index 8d77fee..4d7a1db 100644
  		// A screen scanout kept as it was is in the texture already, unless
  		// a frame since (a rerun) filled it without an upload.
  		if gs.scan_fresh || tex_stale {sdl.UpdateTexture(tex, nil, &gs.screen, gs.DISP_W * 4)}
-@@ -333,6 +455,7 @@ vblank_frame :: proc() {
+@@ -333,6 +457,7 @@ vblank_frame :: proc() {
  	} else if gs.scan_fresh {
  		tex_stale = true
  	}
@@ -19459,7 +19511,7 @@ index 8d77fee..4d7a1db 100644
  	cpu.prof_end(.PRESENT, pt)
  	core.compat_vblank(u64(vblank), w > 0 && h > 0, mem.ram)
  	if vblog[1] > 0 && frame >= vblog[0] && frame <= vblog[1] {vblog_line(w, h)}
-@@ -345,7 +468,7 @@ vblank_frame :: proc() {
+@@ -345,7 +470,7 @@ vblank_frame :: proc() {
  		state_keys_frame()
  		if rbtest[1] > 0 {rbtest_frame()}
  		if stats && frame % STATS_FRAMES == 0 {print_stats()}
@@ -19468,7 +19520,7 @@ index 8d77fee..4d7a1db 100644
  		// DUMP=<dir>: the guest clock and EE and IOP memory per presented
  		// frame (with DUMP_HASH=1, their hashes in <dir>/hashes.tsv, so two
  		// runs can be diffed for the first frame they diverge).
-@@ -401,6 +524,7 @@ vblank_frame :: proc() {
+@@ -401,6 +526,7 @@ vblank_frame :: proc() {
  	length := time.Second * 1001 / time.Duration(pace * 1000)
  	nudge: time.Duration
  	if l, n, ok := display_pace(now); ok {length, nudge = l, n}
@@ -19476,7 +19528,7 @@ index 8d77fee..4d7a1db 100644
  	length += time.Duration(f64(length) * f64(core.net_stretch()))
  	// An absolute deadline: sleep overshoot must not add up, or the game runs
  	// under 60 Hz and the sound queue drains. Far behind, start again from now.
-@@ -412,8 +536,11 @@ vblank_frame :: proc() {
+@@ -412,8 +538,11 @@ vblank_frame :: proc() {
  		core.audio_settle()
  		if late > length {last = now}
  	}
@@ -19489,7 +19541,7 @@ index 8d77fee..4d7a1db 100644
  }
  
  // STATS=1: every STATS_FRAMES presented frames, host frame rate and the
-@@ -475,13 +602,20 @@ print_stats :: proc() {
+@@ -475,13 +604,20 @@ print_stats :: proc() {
  	@(static) pace0, rb0: time.Duration
  	@(static) audio_total0: f64
  	@(static) audio_samples0: int
@@ -19514,7 +19566,7 @@ index 8d77fee..4d7a1db 100644
  	if t0 == {} {
  		fmt.eprintfln("stats: band spin %d", gs.BAND_SPIN)
  		// The first line has no window: faults so far, from boot or a state load.
-@@ -505,6 +639,12 @@ print_stats :: proc() {
+@@ -505,6 +641,12 @@ print_stats :: proc() {
  		audio_samples := audio_speed_samples - audio_samples0
  		avg_audio_speed := (audio_speed_total - audio_total0) / f64(max(audio_samples, 1))
  		fmt.eprintfln("  audio dry %d dropped %d low %.0f ms speed %.0f%%", a.dry, a.dropped, a.low_ms, avg_audio_speed * 100)
@@ -19527,7 +19579,7 @@ index 8d77fee..4d7a1db 100644
  		// The sections' clock (cpu.prof_now) spans the same wall as secs.
  		wall := 1000 * secs / f64(STATS_FRAMES)
  		share := wall / f64(max(tsc - tsc0, 1))
-@@ -522,17 +662,29 @@ print_stats :: proc() {
+@@ -522,17 +664,29 @@ print_stats :: proc() {
  			wall - pace_ms - rb_ms - f64(cpu.prof_top - top0) * share, rb_ms)
  		for p in cpu.Prof {fmt.eprintf("  %v %.2f", p, f64(cpu.prof[p] - prof0[p]) * share)}
  		fmt.eprintfln("  pace %.2f", pace_ms)
@@ -19557,7 +19609,7 @@ index 8d77fee..4d7a1db 100644
  		if gs.haz_on {
  			st := gs.band_stats
  			per := 1 / f64(STATS_FRAMES)
-@@ -541,11 +693,15 @@ print_stats :: proc() {
+@@ -541,11 +695,15 @@ print_stats :: proc() {
  				f64(st.haz_read - haz0.haz_read) * per, f64(st.haz_hoist - haz0.haz_hoist) * per,
  				f64(st.haz_snap - haz0.haz_snap) * per, f64(st.haz_ordered - haz0.haz_ordered) * per)
  		}
@@ -19575,7 +19627,7 @@ index 8d77fee..4d7a1db 100644
  	fault0, patch0 = core.fastmem_faults, core.fastmem_patched
  	t0, cyc0, idle0, spin0, tsc0, prof0 = now, cpu.state.cycles, kernel.idle_cycles, cpu.spin_cycles, tsc, cpu.prof
  	top0, pace0, rb0 = cpu.prof_top, stats_pace, rb
-@@ -653,6 +809,7 @@ rbtest_frame :: proc() {
+@@ -653,6 +811,7 @@ rbtest_frame :: proc() {
  // A headless run reads no other picture.
  @(private)
  readout_due :: proc() -> bool {
@@ -19583,7 +19635,7 @@ index 8d77fee..4d7a1db 100644
  	if next_shot < len(shots) && shots[next_shot] == vblank {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) == core.frames) || core.compat_sample_due(u64(vblank))
  }
-@@ -662,6 +819,7 @@ readout_due :: proc() -> bool {
+@@ -662,6 +821,7 @@ readout_due :: proc() -> bool {
  // game that fills its buffers over several frames has them full when read.
  @(private)
  draw_due :: proc() -> bool {
@@ -19591,7 +19643,7 @@ index 8d77fee..4d7a1db 100644
  	if next_shot < len(shots) && shots[next_shot] - vblank <= SHOT_WARMUP {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) + SHOT_WARMUP >= core.frames) ||
  		core.compat_sample_near(u64(vblank), SHOT_WARMUP)
-@@ -671,11 +829,21 @@ draw_due :: proc() -> bool {
+@@ -671,11 +831,21 @@ draw_due :: proc() -> bool {
  // row stride, width and height.
  @(private)
  screen_picture :: proc(w, h: int) -> (px: []u32, stride, pw, ph: int) {
@@ -19616,7 +19668,7 @@ index 8d77fee..4d7a1db 100644
  }
  
  // The picture on screen as the disc's thumbnail (core.thumb_save), when the
-@@ -716,9 +884,122 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
+@@ -716,9 +886,122 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
  	fmt.eprintln("video: wrote", path)
  }
  
@@ -25846,10 +25898,10 @@ index 51cc75d..3a264cb 100644
  		fmt.eprintfln("native: %s: %s", name, msg)
 diff --git a/ps2/present/present.odin b/ps2/present/present.odin
 new file mode 100644
-index 0000000..6b90eec
+index 0000000..9dce903
 --- /dev/null
 +++ b/ps2/present/present.odin
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,331 @@
 +#+build !wasi
 +// The host's picture output on Vulkan, shared by the renderers and knowing
 +// none of them: the instance, surface and device (core/vulkan.odin's), the
@@ -25948,6 +26000,13 @@ index 0000000..6b90eec
 +	core.vk_check(vk.CreateSwapchainKHR(core.vkc.device, &info, nil, &core.vkc.swap), "vkCreateSwapchainKHR")
 +	if old != 0 {vk.DestroySwapchainKHR(core.vkc.device, old, nil)}
 +	core.vkc.swap_ext = ext
++	// Once per change, for logs: how frames reach the screen.
++	@(static) last_mode: vk.PresentModeKHR = vk.PresentModeKHR(max(i32))
++	@(static) last_ext: vk.Extent2D
++	if mode != last_mode || ext != last_ext {
++		last_mode, last_ext = mode, ext
++		fmt.eprintfln("present: %v, %d images, %dx%d", mode, count, ext.width, ext.height)
++	}
 +	n: u32
 +	vk.GetSwapchainImagesKHR(core.vkc.device, core.vkc.swap, &n, nil)
 +	resize(&core.vkc.swap_imgs, int(n))

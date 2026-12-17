@@ -28,7 +28,8 @@ F11/Alt+Enter fullscreen
 
 Problems?
 ---------
-Send .local\Logs\runner.log. It keeps your last 5 launches. For timing
+Send .local\Logs\runner.log. It keeps your last 5 launches, with your
+PC's details and a frame-rate summary for each one. For per-second timing
 details, start the game from Command Prompt in this folder with:
 
     set PS_STATS=1

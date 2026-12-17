@@ -43,7 +43,7 @@ Saves, settings and logs live in the `.local` folder inside the game folder; kee
 
 ### Reporting Problems
 
-Send `Logs/runner.log` from the data folder (`.local` without RecompLauncher, the game's data folder with it). It keeps the last 5 launches, with each launch's start time, GPU, driver, render scale and any `PS_` settings. For frame timings, start the game once with `PS_STATS=1` set (Command Prompt: `set PS_STATS=1`, then `PaRappa2Runner.exe`).
+Send `Logs/runner.log` from the data folder (`.local` without RecompLauncher, the game's data folder with it). It keeps the last 5 launches. Each one records the start time, OS, CPU, RAM, GPU, driver, render scale, present mode, where the renderer's buffers live, and any `PS_` settings. When the game closes from a window it adds a summary line: average FPS, frame-time 99th percentile and worst, slow frames, CPU work and present time, and how often the audio ran dry. For per-second frame timings, start the game once with `PS_STATS=1` set (Command Prompt: `set PS_STATS=1`, then `PaRappa2Runner.exe`).
 
 ## Verified Status
 
@@ -94,6 +94,7 @@ Override defaults in `settings.tsv` or via environment variables:
 | `PS_AUDIO_LATENCY` | `40` | Sound queued ahead of the speakers, in ms (`20`–`250`). Lower is snappier; raise it if you hear crackles |
 | `PS_AUDIO_OFFSET` | `0` | Extra tap-timing calibration in ms (`-100`–`200`): raise it if you have to tap early (e.g. Bluetooth audio), lower it if late |
 | `PS_FPS` | `0` | Set `1` to start with the frame-rate readout on (`F3` toggles it) |
+| `PS_VK_HOSTMEM` | `0` | Set `1` to keep the renderer's buffers in system memory instead of GPU memory the CPU can write (diagnostic) |
 
 Memory card saves are stored locally in `.local/cards/`.
 

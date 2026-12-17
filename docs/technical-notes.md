@@ -37,6 +37,14 @@ Stage 8 needed 15–18.5 ms of CPU work a frame and dipped to 54 FPS. Three caus
 2. Odin checks every array index with a call. The guest memory reader (`rd32`) now does one range check for its four bytes, and loops whose indices are in range by construction use `#no_bounds_check`.
 3. The effect's bilinear blend is integer math. With 4-bit weights, every step of the float form is a multiple of 1/256, so the integer result is exact.
 
+## Integrated AMD GPUs
+
+A Ryzen 5 5625U (Radeon Vega 7) ran at 4–5 FPS: 213 ms of every 217 ms frame was spent in present. The renderer's vertex, texture and frame buffers were in the first memory type that is host-visible and host-coherent, which is system memory. AMD's driver maps that memory uncached for the GPU, so every vertex and texel read crossed the bus without caching.
+
+`render/bufpool.odin` (`gpu_buf`) now puts these buffers in device-local, host-visible memory when the device has a heap of at least 1 GB of it (resizable BAR on discrete cards, the carve-out on APUs). It uses up to half of that heap and falls back to system memory beyond it. `PS_VK_HOSTMEM=1` forces system memory. The CPU only writes this memory: reads from it are slow too. So decoded textures keep a CPU copy (`Tex.host`, `render/tim2.odin`), and the menderer effect reads that copy instead of the mapped buffer. With that change, Stage 8 CPU work fell from 12–13 ms to about 7.5 ms a frame on the test machine. Screenshots and audio stay byte-identical.
+
+`runner.log` now names the memory the buffers went to, the present mode and swapchain size, the OS, CPU and RAM. When the game closes it adds a session summary (frame-time percentiles, slow frames, present time, audio underruns).
+
 ## PS2 Hardware Fixes Required
 
 These fixes, used by the developer build's emulated path, live in `patches/ps-recomp-parappa2.patch` against `ps-recomp` commit `f2b19bfe247f2da5611dd342209f8622df1d9ab1`:

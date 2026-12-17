@@ -9,6 +9,7 @@ import sound "../../sound"
 import sys "../../sys"
 import video "../../video"
 import "ps:ps2"
+import host "ps:ps2/host"
 
 TITLE :: "PaRappa the Rapper 2"
 
@@ -71,6 +72,7 @@ vblank_hook :: proc() {
 }
 
 quit_hook :: proc() {
+	if line := host.session_summary(); line != "" {runner_log("%s", line)}
 	if cfg.render {
 		render.finish()
 	}

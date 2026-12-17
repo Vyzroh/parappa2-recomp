@@ -121,12 +121,12 @@ store_menderer_copy :: proc(dbp: u32) {
 	base, ok := tex_resolve(tex_key(tex0, 0x60, 0x00800000))
 	if !ok {return}
 	bw, bh := base.w, base.h
-	bt := ([^]u32)(base.buf.ptr)[:bw * bh]
+	bt := base.host[:bw * bh]
 	tcc := (tex0 >> 34) & 1 != 0
 	W, H :: 256, 128
 	px := make([]u32, W * H, context.temp_allocator)
 	if dt, dok := tex_resolve(tex_key(u64(dbp) | 4 << 14 | 8 << 26 | 7 << 30, 0, 0)); dok && dt.w == W && dt.h == H {
-		copy(px, ([^]u32)(dt.buf.ptr)[:W * H])
+		copy(px, dt.host[:W * H])
 	}
 	// The GS's bilinear filter with 4-bit weights. In integers it is exact:
 	// with weights k/16 every step of the float form (lerp along U, then V)
@@ -334,7 +334,7 @@ emit_alpha_modulation :: proc() {
 	slot := title_state.alpha_ring
 	title_state.alpha_ring = (title_state.alpha_ring + 1) % RING
 	if title_state.alpha_bufs[slot].buf == 0 {
-		title_state.alpha_bufs[slot] = core.vk_buf_create(ALPHA_W * ALPHA_H * 4, {.STORAGE_BUFFER}, {.HOST_VISIBLE, .HOST_COHERENT})
+		title_state.alpha_bufs[slot] = gpu_buf(ALPHA_W * ALPHA_H * 4)
 	}
 	abuf := title_state.alpha_bufs[slot]
 	px := ([^]u32)(abuf.ptr)[:ALPHA_W * ALPHA_H]

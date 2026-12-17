@@ -644,7 +644,7 @@ record :: proc(cmd: vk.CommandBuffer) {
 	need := ubo_base + mesh_count * size_of(Mesh_UBO)
 	if vb.size < need {
 		if vb.buf != 0 {retire(vb^)}
-		vb^ = core.vk_buf_create(max(need * 2, 1 << 16), {.STORAGE_BUFFER}, {.HOST_VISIBLE, .HOST_COHERENT})
+		vb^ = gpu_buf(max(need * 2, 1 << 16))
 	}
 	if verts_bytes > 0 {copy(vb.ptr[:verts_bytes], ([^]u8)(raw_data(g.verts))[:verts_bytes])}
 	ubo_off := ubo_base
@@ -879,7 +879,7 @@ frame_arena_alloc :: proc(n: int) -> (addr: vk.DeviceAddress, dst: []u8) {
 		size := max(FRAME_ARENA_MIN, b.size * 2)
 		for size < off + n {size *= 2}
 		if b.buf != 0 {retire(b^)}
-		b^ = core.vk_buf_create(size, {.STORAGE_BUFFER}, {.HOST_VISIBLE, .HOST_COHERENT})
+		b^ = gpu_buf(size)
 		off = 0
 	}
 	a.off = off + n

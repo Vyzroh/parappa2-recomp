@@ -397,6 +397,9 @@ Tex :: struct {
 	seen_gen: int, // last `load_gen` checked (O(1) fast path when unchanged)
 	lo, n:    u32, // TBP range of the picture
 	clo, cn:  u32, // CBP range of the CLUT (cn 0: none)
+	// The decoded pixels on the host, which the CPU reads (buf, possibly in
+	// device-local memory, is only written: gpu_read_mem).
+	host:     []u32,
 }
 
 tex_cache: map[Tex_Key]Tex
@@ -739,7 +742,11 @@ tex_resolve :: proc(k: Tex_Key) -> (t: ^Tex, ok: bool) {
 	cur.w, cur.h = w, h
 	cur.lo, cur.n = k.tbp & 0x3fff, span(k.psm, tbw, w, h)
 	cur.cn = 0
-	out := ([^]u32)(cur.buf.ptr)[:w * h]
+	if len(cur.host) != w * h {
+		if cur.host != nil {delete(cur.host, core.long_allocator())}
+		cur.host = make([]u32, w * h, core.long_allocator())
+	}
+	out := cur.host
 	alpha16 :: proc(k: Tex_Key, rgb: u32, a: u8) -> u32 {
 		if k.aem && rgb == 0 {return 0}
 		return u32(a != 0 ? k.ta1 : k.ta0)
@@ -791,6 +798,7 @@ tex_resolve :: proc(k: Tex_Key) -> (t: ^Tex, ok: bool) {
 			out[y * w + x] = px
 		}
 	}
+	copy(([^]u32)(cur.buf.ptr)[:w * h], out)
 	cur.seq = global_write_seq
 	cur.seen_gen = load_gen
 	return cur, true
@@ -853,8 +861,7 @@ retire_due :: proc() {
 			if pool_owns(retired[i].buf) {
 				pool_put(retired[i].buf)
 			} else {
-				vk.DestroyBuffer(core.vkc.device, retired[i].buf.buf, nil)
-				vk.FreeMemory(core.vkc.device, retired[i].buf.mem, nil)
+				gpu_buf_free(retired[i].buf)
 			}
 			unordered_remove(&retired, i)
 		} else {

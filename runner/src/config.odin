@@ -9,6 +9,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import si "core:sys/info"
 import "core:time"
 import sound "../../sound"
 import sys "../../sys"
@@ -389,6 +390,11 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 		h, mi, sec := time.clock(now)
 		runner_log("started_utc=%04d-%02d-%02d %02d:%02d:%02d", y, int(mo), d, h, mi, sec)
 	}
+	// The machine, for reports: OS, CPU, cores, memory.
+	if v, ok := si.os_version(context.temp_allocator); ok {runner_log("os=%s", v.full)}
+	runner_log("cpu=%s", si.cpu_name())
+	if pc, lc, ok := si.cpu_core_count(); ok {runner_log("cpu_cores=%d physical, %d logical", pc, lc)}
+	if total, free, _, _, ok := si.ram_stats(); ok {runner_log("ram=%d MB total, %d MB free", total >> 20, free >> 20)}
 	// Every PS_ setting in the environment (test and tuning switches): a log
 	// sent in says which were on.
 	if env, eerr := os.environ(context.temp_allocator); eerr == nil {

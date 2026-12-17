@@ -1,5 +1,6 @@
 package render
 
+import "core:fmt"
 import vk "vendor:vulkan"
 import "ps:core"
 
@@ -43,14 +44,14 @@ pool_buf :: proc(size: int) -> core.Vk_Buf {
 		pool.mems = make(type_of(pool.mems), core.long_allocator()) // host memory (host_containers)
 		pool.free = make(type_of(pool.free), core.long_allocator())
 	}
-	if cls > POOL_BLOCK / 4 {return core.vk_buf_create(size, {.STORAGE_BUFFER}, {.HOST_VISIBLE, .HOST_COHERENT})}
+	if cls > POOL_BLOCK / 4 {return gpu_buf(size)}
 	if l, ok := &pool.free[cls]; ok && len(l) > 0 {
 		b := pop(l)
 		b.size = size
 		return b
 	}
 	if pool.cur.buf == 0 || pool.off + cls > POOL_BLOCK {
-		pool.cur = core.vk_buf_create(POOL_BLOCK, {.STORAGE_BUFFER}, {.HOST_VISIBLE, .HOST_COHERENT})
+		pool.cur = gpu_buf(POOL_BLOCK)
 		pool.off = 0
 		pool.mems[pool.cur.mem] = {}
 	}
@@ -72,4 +73,83 @@ pool_put :: proc(b: core.Vk_Buf) {
 	cls := pool_class(b.size)
 	if cls not_in pool.free {pool.free[cls] = make([dynamic]core.Vk_Buf, core.long_allocator())}
 	append(&pool.free[cls], b)
+}
+
+// Where buffers the GPU reads every frame (textures, vertices, constants)
+// live. The first host-visible coherent type is system memory, which AMD
+// GPUs read uncached: on an integrated Radeon a frame took 200 ms there. A
+// device-local type that the host can also map (AMD's integrated GPUs, and
+// any GPU with Resizable BAR / Smart Access Memory) is read through the
+// GPU's caches, so it is taken when its heap has room: at least
+// GPU_MEM_HEAP_MIN, and this package keeps under GPU_MEM_SHARE of it,
+// falling back to system memory past that. The host only writes these
+// buffers (reads from such memory are slow), Tex.host holds what the CPU
+// reads back. PS_VK_HOSTMEM=1 keeps everything in system memory.
+@(private)
+GPU_MEM_HEAP_MIN :: 1 << 30
+@(private)
+GPU_MEM_SHARE :: 0.5
+
+@(private)
+gpu_mem: struct {
+	picked:  bool,
+	local:   bool, // a device-local host-visible type is in use
+	budget:  int,
+	used:    int,
+	sizes:   map[vk.DeviceMemory]int, // device-local allocations
+}
+
+@(private)
+HOST_MEM :: vk.MemoryPropertyFlags{.HOST_VISIBLE, .HOST_COHERENT}
+
+// The memory flags for a GPU-read buffer of `size` bytes.
+@(private)
+gpu_read_mem :: proc(size: int) -> vk.MemoryPropertyFlags {
+	if !gpu_mem.picked {
+		gpu_mem.picked = true
+		want := HOST_MEM + {.DEVICE_LOCAL}
+		props := core.vkc.mem_props
+		best: vk.DeviceSize
+		for i in 0 ..< props.memoryTypeCount {
+			t := props.memoryTypes[i]
+			if want <= t.propertyFlags {best = max(best, props.memoryHeaps[t.heapIndex].size)}
+		}
+		if core.env("VK_HOSTMEM") == "1" {
+			fmt.eprintln("render: buffers in system memory (PS_VK_HOSTMEM=1)")
+		} else if best >= GPU_MEM_HEAP_MIN {
+			gpu_mem.local = true
+			gpu_mem.budget = int(f64(best) * GPU_MEM_SHARE)
+			fmt.eprintf("render: buffers in device-local host-visible memory (heap %d MB, using up to %d MB)\n", best >> 20, gpu_mem.budget >> 20)
+		} else {
+			fmt.eprintf("render: buffers in system memory (device-local host-visible heap %d MB)\n", best >> 20)
+		}
+	}
+	if gpu_mem.local && gpu_mem.used + size <= gpu_mem.budget {
+		gpu_mem.used += size
+		return HOST_MEM + {.DEVICE_LOCAL}
+	}
+	return HOST_MEM
+}
+
+// A GPU-read storage buffer (gpu_read_mem's memory), mapped.
+@(private)
+gpu_buf :: proc(size: int) -> core.Vk_Buf {
+	flags := gpu_read_mem(size)
+	b := core.vk_buf_create(size, {.STORAGE_BUFFER}, flags)
+	if .DEVICE_LOCAL in flags {
+		if gpu_mem.sizes == nil {gpu_mem.sizes = make(map[vk.DeviceMemory]int, core.long_allocator())}
+		gpu_mem.sizes[b.mem] = size
+	}
+	return b
+}
+
+// Free a buffer of its own (not the pool's), giving back its budget.
+@(private)
+gpu_buf_free :: proc(b: core.Vk_Buf) {
+	if n, ok := gpu_mem.sizes[b.mem]; ok {
+		gpu_mem.used -= n
+		delete_key(&gpu_mem.sizes, b.mem)
+	}
+	vk.DestroyBuffer(core.vkc.device, b.buf, nil)
+	vk.FreeMemory(core.vkc.device, b.mem, nil)
 }
