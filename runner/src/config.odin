@@ -9,10 +9,12 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import sound "../../sound"
 import sys "../../sys"
 import video "../../video"
 import "ps:core"
+import sdl "vendor:sdl2"
 
 Runner_Config :: struct {
 	root:     string,
@@ -40,6 +42,13 @@ g_log_file: ^os.File
 
 g_log_path: string
 
+// The sessions runner.log holds, this one included, and the bytes it keeps
+// of the earlier ones.
+LOG_SESSIONS :: 5
+LOG_KEEP_MAX :: 4 << 20
+// The line each session starts with (resolve_config writes it first).
+LOG_SESSION_MARK :: "================================================================\nPaRappa2Runner started"
+
 @(private = "file")
 init_runner_log :: proc(data_dir: string) {
 	if data_dir == "" {return}
@@ -48,9 +57,33 @@ init_runner_log :: proc(data_dir: string) {
 		return
 	}
 	p, _ := filepath.join({logs_dir, "runner.log"}, context.allocator)
+	// runner.log keeps the last LOG_SESSIONS - 1 sessions before this one
+	// (each starts at LOG_SESSION_MARK) and at most LOG_KEEP_MAX bytes of
+	// them, so a log sent after a later launch still has the run it is about.
+	old, _ := os.read_entire_file(p, context.temp_allocator)
+	keep := string(old)
+	starts: [dynamic]int
+	starts.allocator = context.temp_allocator
+	for i := 0; i < len(keep); {
+		j := strings.index(keep[i:], LOG_SESSION_MARK)
+		if j < 0 {break}
+		append(&starts, i + j)
+		i += j + len(LOG_SESSION_MARK)
+	}
+	if len(starts) >= LOG_SESSIONS {keep = keep[starts[len(starts) - (LOG_SESSIONS - 1)]:]}
+	if len(keep) > LOG_KEEP_MAX {
+		cut := len(keep) - LOG_KEEP_MAX
+		if n := strings.index(keep[cut:], "\n"); n >= 0 {cut += n + 1}
+		keep = keep[cut:]
+	}
 	f, err := os.open(p, {.Write, .Create, .Trunc})
 	if err != nil {
 		return
+	}
+	if len(keep) > 0 {
+		_, _ = os.write_string(f, keep)
+		if !strings.has_suffix(keep, "\n") {_, _ = os.write_string(f, "\n")}
+		_, _ = os.write_string(f, "\n")
 	}
 	g_log_path = p
 	g_log_file = f
@@ -121,6 +154,24 @@ runner_log :: proc(format: string, args: ..any) {
 	_, _ = os.write_string(g_log_file, msg)
 	_, _ = os.write_string(g_log_file, "\n")
 	_ = os.flush(g_log_file)
+}
+
+// A fatal error the player can see: printed, logged, and, outside
+// RecompLauncher (which shows its own), shown in a message box, since a
+// runner started by double-click has no console.
+fatal :: proc(code: int, msg: string) -> ! {
+	runner_log("FATAL(exit %d): %s", code, msg)
+	fmt.eprintln("parappa2:", msg)
+	log_hint := g_log_path != "" ? fmt.tprintf("\n\nDetails: %s", g_log_path) : ""
+	if g_log_path != "" {fmt.eprintln("parappa2: Diagnostic log:", g_log_path)}
+	close_runner_log()
+	rl, _ := os.lookup_env("RECOMPLAUNCHER", context.temp_allocator)
+	hl, _ := os.lookup_env("PS_HEADLESS", context.temp_allocator)
+	if rl == "" && hl != "1" {
+		text := strings.clone_to_cstring(fmt.tprintf("%s%s", msg, log_hint), context.temp_allocator)
+		sdl.ShowSimpleMessageBox(sdl.MESSAGEBOX_ERROR, "PaRappa the Rapper 2", text, nil)
+	}
+	os.exit(code)
 }
 
 close_runner_log :: proc() {
@@ -332,6 +383,19 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	for arg, idx in os.args {
 		runner_log("argv[%d]=%q", idx, arg)
 	}
+	{
+		now := time.now()
+		y, mo, d := time.date(now)
+		h, mi, sec := time.clock(now)
+		runner_log("started_utc=%04d-%02d-%02d %02d:%02d:%02d", y, int(mo), d, h, mi, sec)
+	}
+	// Every PS_ setting in the environment (test and tuning switches): a log
+	// sent in says which were on.
+	if env, eerr := os.environ(context.temp_allocator); eerr == nil {
+		for e in env {
+			if strings.has_prefix(e, "PS_") {runner_log("env %s", e)}
+		}
+	}
 
 	// Load {data}/config.ini before applying explicit CLI overrides.
 	ini_path, _ := filepath.join({cfg.data_dir, "config.ini"}, context.temp_allocator)
@@ -429,14 +493,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 		if last_bad_reason == "" {
 			last_bad_reason = fmt.tprintf("%v", d_err) if cfg.disc != "" else "no disc argument or .iso/.cue/.bin found"
 		}
-		runner_log("FATAL(exit 2): disc image not found (tried=%q reason=%q)", last_bad_disc, last_bad_reason)
-		close_runner_log()
-		fmt.eprintf("parappa2: disc image not found (tried: %s; reason: %s).\n", last_bad_disc, last_bad_reason)
-		fmt.eprintln("parappa2: Run Easy Setup in RecompLauncher, clear Launch Options if a folder was saved, or pass --disc=<iso-file> --user-dir=<recompdata-location>.")
-		if g_log_path != "" {
-			fmt.eprintln("parappa2: Diagnostic log:", g_log_path)
-		}
-		os.exit(2)
+		fatal(2, fmt.tprintf("Disc image not found (tried: %s; reason: %s).\n\nPut your PaRappa the Rapper 2 (USA) .iso in the game folder, drag it onto PaRappa2Runner.exe, or start it with --disc=<iso-file>. In RecompLauncher, run Easy Setup and clear any folder saved in Launch Options.", last_bad_disc, last_bad_reason))
 	}
 	runner_log("resolved disc=%q (source=%s)", cfg.disc, disc_source)
 
@@ -449,15 +506,15 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 			cfg.native = cand
 		}
 	}
+	// Outside RecompLauncher nothing else runs Easy Setup: when native.bin is
+	// missing or from an older setup, run PaRappa2Prepare from beside this
+	// exe on the disc just found (it records the disc in Recomp/disc.txt for
+	// the next launch).
+	if rl, _ := os.lookup_env("RECOMPLAUNCHER", context.temp_allocator); rl == "" && setup_stale(cfg.native) {
+		run_setup(exe_dir, cfg.data_dir, cfg.disc)
+	}
 	if ok, n_err := file_readable(cfg.native); !ok {
-		runner_log("FATAL(exit 2): native.bin missing/unreadable at %q: %v", cfg.native, n_err)
-		close_runner_log()
-		fmt.eprintf("parappa2: recompiled native.bin not found at %s (%v).\n", cfg.native, n_err)
-		fmt.eprintln("parappa2: Run Easy Setup in RecompLauncher, or pass --user-dir=<recompdata-location>.")
-		if g_log_path != "" {
-			fmt.eprintln("parappa2: Diagnostic log:", g_log_path)
-		}
-		os.exit(2)
+		fatal(2, fmt.tprintf("The recompiled game files were not found at %s (%v).\n\nRun Easy Setup in RecompLauncher, or keep PaRappa2Prepare.exe next to PaRappa2Runner.exe so the game can set itself up.", cfg.native, n_err))
 	}
 	runner_log("resolved native=%q", cfg.native)
 	// The game's calls reach the port's sound only in code built for it, which
@@ -489,10 +546,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 		// older setup (without the port's hooks) cannot run, and there is no
 		// iop.bin to fall back on.
 		if !cfg.render {
-			runner_log("FATAL(exit 2): native.bin is from an older setup (no render hooks); run Easy Setup again")
-			close_runner_log()
-			fmt.eprintln("parappa2: the recompiled files are from an older setup. Run Easy Setup again in RecompLauncher.")
-			os.exit(2)
+			fatal(2, "The recompiled game files are from an older setup. Run Easy Setup again in RecompLauncher (or delete the Recomp folder in the data folder and start the game again).")
 		}
 	} else {
 		if !cfg.sound {
@@ -530,6 +584,11 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 	if core.env("COMPAT") == "1" {
 		return
 	}
+	// Rhythm timing (as port/src/local.odin): 40 ms of sound queued, and the
+	// game judges by the position heard that far back. Either can be set in
+	// the environment.
+	set_env_if_unset("PS_AUDIO_LATENCY", "40")
+	set_env_if_unset("PS_AUDIO_OFFSET", "0")
 	// "auto" (or nothing) leaves PS_SCALE unset: the renderer then picks 3x, or
 	// a lower scale on an integrated GPU.
 	if n, ok := strconv.parse_int(cfg.scale); ok && n >= 1 && n <= 8 {
@@ -565,4 +624,35 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 		os.get_env("PS_MUTE", context.temp_allocator),
 		os.get_env("PS_VOLUME", context.temp_allocator),
 	)
+}
+
+// Whether native.bin is missing or from a setup without the port's render
+// hooks (build.txt), which this build cannot run.
+@(private = "file")
+setup_stale :: proc(native: string) -> bool {
+	if ok, _ := file_readable(native); !ok {return true}
+	stamp, _ := filepath.join({filepath.dir(native), "build.txt"}, context.temp_allocator)
+	built, _ := os.read_entire_file(stamp, context.temp_allocator)
+	return !strings.contains(string(built), " 0x00145238")
+}
+
+// Easy Setup without RecompLauncher: PaRappa2Prepare --data <data> --disc
+// <disc>, waited for; its own log is Logs/prepare.log.
+@(private = "file")
+run_setup :: proc(exe_dir, data_dir, disc: string) {
+	exe := "PaRappa2Prepare.exe" when ODIN_OS == .Windows else "PaRappa2Prepare"
+	prep, _ := filepath.join({exe_dir, exe}, context.temp_allocator)
+	if !file_exists(prep) {
+		runner_log("setup: %s not found; cannot set up without RecompLauncher", prep)
+		return
+	}
+	runner_log("setup: running %s --data %q --disc %q", prep, data_dir, disc)
+	fmt.eprintln("parappa2: first launch: recompiling the game from your disc (a few seconds)...")
+	p, err := os.process_start({command = {prep, "--data", data_dir, "--disc", disc}})
+	if err != nil {
+		runner_log("setup: cannot start: %v", err)
+		return
+	}
+	st, werr := os.process_wait(p)
+	runner_log("setup: exited %d (%v)", st.exit_code, werr)
 }

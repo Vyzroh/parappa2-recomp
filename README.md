@@ -33,6 +33,18 @@ This project ships a full [**RecompLauncher**](https://recomplauncher.com) integ
      PaRappa2Runner.exe --user-dir=recompdata --disc="C:\path\to\PaRappa the Rapper 2 (USA) (En,Ja).iso"
      ```
 
+### Without RecompLauncher
+
+1. Download `PaRappa2Recomp-v<version>-Windows-x64.zip` from **Releases** and unzip it anywhere.
+2. Put your `.iso` in that folder, or drag it onto `PaRappa2Runner.exe`.
+3. The first launch recompiles the game from your disc (a few seconds). After that, double-clicking `PaRappa2Runner.exe` is enough: the disc's location is remembered.
+
+Saves, settings and logs live in the `.local` folder inside the game folder; keep it when updating. If the game can't start, it says why in a message box.
+
+### Reporting Problems
+
+Send `Logs/runner.log` from the data folder (`.local` without RecompLauncher, the game's data folder with it). It keeps the last 5 launches, with each launch's start time, GPU, driver, render scale and any `PS_` settings. For frame timings, start the game once with `PS_STATS=1` set (Command Prompt: `set PS_STATS=1`, then `PaRappa2Runner.exe`).
+
 ## Verified Status
 
 - **Static Recompilation:** Full `SCUS_971.67` EE `.text` (`0x00100000`–`0x00185394`) and VU `.vutext` (`0x001853a0`–`0x00187bf0`) compiled to native x86-64 via Odin.
