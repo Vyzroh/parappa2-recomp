@@ -31,6 +31,9 @@ Runner_Config :: struct {
 	iop:      string,
 	cards:    string,
 	// Resolved settings (empty = leave env default)
+	latency_ms: string, // Audio/latency_ms -> PS_AUDIO_LATENCY
+	offset_ms:  string, // Audio/offset_ms -> PS_AUDIO_OFFSET
+	show_fps:   string, // General/show_fps -> PS_FPS ("true" or "false")
 	scale:      string,
 	backend:    string, // read from an old config.ini only, to say once that it is ignored
 	fullscreen: string, // "true" or "false"
@@ -43,6 +46,10 @@ g_log_file: ^os.File
 
 g_log_path: string
 
+// What to say once runner.log is open: why it is not in {data}/Logs.
+@(private = "file")
+g_log_note: string
+
 // The sessions runner.log holds, this one included, and the bytes it keeps
 // of the earlier ones.
 LOG_SESSIONS :: 5
@@ -52,10 +59,26 @@ LOG_SESSION_MARK :: "===========================================================
 
 @(private = "file")
 init_runner_log :: proc(data_dir: string) {
-	if data_dir == "" {return}
-	logs_dir, _ := filepath.join({data_dir, "Logs"}, context.temp_allocator)
+	// {data}/Logs first; where that cannot be made or opened (a read-only
+	// install folder), the system's temp folder, so a failure still leaves a log.
+	why := "no data folder"
+	if data_dir != "" {
+		logs_dir, _ := filepath.join({data_dir, "Logs"}, context.temp_allocator)
+		if open_runner_log(logs_dir, &why) {return}
+	}
+	tmp, terr := os.temp_directory(context.temp_allocator)
+	if terr != nil {return}
+	alt, _ := filepath.join({tmp, "PaRappa2Runner"}, context.temp_allocator)
+	if open_runner_log(alt, &why) {
+		g_log_note = fmt.aprintf("runner.log could not be used in the data folder (%s); logging to %s instead", why, g_log_path)
+	}
+}
+
+@(private = "file")
+open_runner_log :: proc(logs_dir: string, why: ^string) -> bool {
 	if merr := os.make_directory_all(logs_dir); merr != nil && !(merr == .Exist && os.is_dir(logs_dir)) {
-		return
+		why^ = fmt.tprintf("cannot create %s: %v", logs_dir, merr)
+		return false
 	}
 	p, _ := filepath.join({logs_dir, "runner.log"}, context.allocator)
 	// runner.log keeps the last LOG_SESSIONS - 1 sessions before this one
@@ -79,7 +102,8 @@ init_runner_log :: proc(data_dir: string) {
 	}
 	f, err := os.open(p, {.Write, .Create, .Trunc})
 	if err != nil {
-		return
+		why^ = fmt.tprintf("cannot open %s: %v", p, err)
+		return false
 	}
 	if len(keep) > 0 {
 		_, _ = os.write_string(f, keep)
@@ -99,6 +123,7 @@ init_runner_log :: proc(data_dir: string) {
 		}
 		os.stderr = &g_tee
 	}
+	return true
 }
 
 // The process's own stderr, the file that stands in for it (same handle, so
@@ -243,6 +268,7 @@ load_ini :: proc(path: string, cfg: ^Runner_Config) {
 	raw, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil {
 		runner_log("config.ini not loaded (%s): %v", path, err)
+		if err == .Not_Exist {write_default_ini(path)}
 		return
 	}
 	runner_log("loaded config.ini: %s", path)
@@ -272,7 +298,53 @@ load_ini :: proc(path: string, cfg: ^Runner_Config) {
 			cfg.muted = strings.clone(val)
 		case "Audio/volume":
 			cfg.volume = strings.clone(val)
+		case "Audio/latency_ms":
+			cfg.latency_ms = strings.clone(val)
+		case "Audio/offset_ms":
+			cfg.offset_ms = strings.clone(val)
+		case "General/show_fps":
+			cfg.show_fps = strings.clone(val)
 		}
+	}
+}
+
+// Written on the first launch (no config.ini yet): every key there is, at its
+// default, so the file says what can be set.
+DEFAULT_INI :: `# PaRappa the Rapper 2 settings. Lines starting with # or ; are comments.
+# A setting in the environment (PS_SCALE, PS_AUDIO_LATENCY, ...) or on the
+# command line (--scale, --fullscreen, --mute, --volume) wins over this file.
+
+[Video]
+# Internal resolution multiplier: auto, or a whole number from 1 to 8.
+scale = auto
+# true: borderless fullscreen (F11 or Alt+Enter toggles it in the game).
+fullscreen = false
+
+[Audio]
+# true: no sound.
+muted = false
+# 0 to 100.
+volume = 100
+# Sound queued ahead of the speakers, in ms (20 to 250). Lower is snappier;
+# raise it if you hear crackles.
+latency_ms = 40
+# Extra delay to allow for what the PC adds after the game (Bluetooth,
+# speakers), in ms (-100 to 200). Raise it if you have to tap early, lower
+# it if you tap late. Rhythm judging follows it.
+offset_ms = 0
+
+[General]
+# true: show the frame rate in the window title (F3 toggles it in the game).
+show_fps = false
+`
+
+@(private = "file")
+write_default_ini :: proc(path: string) {
+	_ = os.make_directory_all(filepath.dir(path))
+	if werr := os.write_entire_file(path, transmute([]u8)string(DEFAULT_INI)); werr != nil {
+		runner_log("could not write the default config.ini %s: %v", path, werr)
+	} else {
+		runner_log("wrote the default config.ini: %s", path)
 	}
 }
 
@@ -375,6 +447,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 
 	runner_log("================================================================")
 	runner_log("PaRappa2Runner started")
+	if g_log_note != "" {runner_log("%s", g_log_note)}
 	runner_log("version=%s commit=%s arch=%s", PORT_VERSION, core.COMMIT, core.NATIVE_ARCH_NAME)
 	runner_log("exe_dir=%s", exe_dir)
 	runner_log("cwd=%s", cwd)
@@ -572,10 +645,7 @@ resolve_config :: proc() -> (cfg: Runner_Config) {
 	for sub in ([]string{"Cards", "Logs", "Cache", "Screenshots"}) {
 		p, _ := filepath.join({cfg.data_dir, sub}, context.temp_allocator)
 		if merr := os.make_directory_all(p); merr != nil && !(merr == .Exist && os.is_dir(p)) {
-			runner_log("FATAL(exit 1): cannot create directory %q: %v", p, merr)
-			close_runner_log()
-			fmt.eprintln("parappa2: cannot create directory", p, merr)
-			os.exit(1)
+			fatal(1, fmt.tprintf("The game cannot create its data folder %s (%v).\n\nIt keeps your saves, settings and logs there. If the game is in a protected folder such as Program Files, move it somewhere you can write to (for example your Documents or Desktop), or start it with --user-dir=<a writable folder>.", p, merr))
 		}
 	}
 	cfg.cards, _ = filepath.join({cfg.data_dir, "Cards"}, context.allocator)
@@ -593,6 +663,15 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 	// Rhythm timing (as port/src/local.odin): 40 ms of sound queued, and the
 	// game judges by the position heard that far back. Either can be set in
 	// the environment.
+	if n, ok := strconv.parse_int(strings.trim_space(cfg.latency_ms)); ok {
+		set_env_if_unset("PS_AUDIO_LATENCY", fmt.tprintf("%d", n))
+	}
+	if n, ok := strconv.parse_int(strings.trim_space(cfg.offset_ms)); ok {
+		set_env_if_unset("PS_AUDIO_OFFSET", fmt.tprintf("%d", n))
+	}
+	if strings.equal_fold(cfg.show_fps, "true") || cfg.show_fps == "1" {
+		set_env_if_unset("PS_FPS", "1")
+	}
 	set_env_if_unset("PS_AUDIO_LATENCY", "40")
 	set_env_if_unset("PS_AUDIO_OFFSET", "0")
 	// "auto" (or nothing) leaves PS_SCALE unset: the renderer then picks 3x, or
@@ -624,11 +703,14 @@ apply_runtime_settings :: proc(cfg: Runner_Config) {
 	}
 
 	runner_log(
-		"settings: PS_SCALE=%s PS_FULLSCREEN=%s PS_MUTE=%s PS_VOLUME=%s",
+		"settings: PS_SCALE=%s PS_FULLSCREEN=%s PS_MUTE=%s PS_VOLUME=%s PS_AUDIO_LATENCY=%s PS_AUDIO_OFFSET=%s PS_FPS=%s",
 		os.get_env("PS_SCALE", context.temp_allocator),
 		os.get_env("PS_FULLSCREEN", context.temp_allocator),
 		os.get_env("PS_MUTE", context.temp_allocator),
 		os.get_env("PS_VOLUME", context.temp_allocator),
+		os.get_env("PS_AUDIO_LATENCY", context.temp_allocator),
+		os.get_env("PS_AUDIO_OFFSET", context.temp_allocator),
+		os.get_env("PS_FPS", context.temp_allocator),
 	)
 }
 

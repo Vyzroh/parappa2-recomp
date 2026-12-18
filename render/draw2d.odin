@@ -745,7 +745,7 @@ movie_picture :: proc(rgba: []u32, upload: bool) {
 	if upload || movie_tex.buf == 0 {
 		if movie_tex.buf != 0 {tex_buf_retire(movie_tex)}
 		movie_tex = tex_buf_get(n * 4)
-		copy(([^]u32)(movie_tex.ptr)[:n], rgba[:n])
+		gpu_write(movie_tex, ([^]u8)(raw_data(rgba))[:n * 4])
 	}
 	m := Material {
 		tme    = true,

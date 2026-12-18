@@ -398,7 +398,7 @@ Tex :: struct {
 	lo, n:    u32, // TBP range of the picture
 	clo, cn:  u32, // CBP range of the CLUT (cn 0: none)
 	// The decoded pixels on the host, which the CPU reads (buf, possibly in
-	// device-local memory, is only written: gpu_read_mem).
+	// device-local memory, is only written: gpu_write).
 	host:     []u32,
 }
 
@@ -798,7 +798,7 @@ tex_resolve :: proc(k: Tex_Key) -> (t: ^Tex, ok: bool) {
 			out[y * w + x] = px
 		}
 	}
-	copy(([^]u32)(cur.buf.ptr)[:w * h], out)
+	gpu_write(cur.buf, ([^]u8)(raw_data(out))[:w * h * 4])
 	cur.seq = global_write_seq
 	cur.seen_gen = load_gen
 	return cur, true

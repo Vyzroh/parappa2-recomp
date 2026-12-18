@@ -335,8 +335,8 @@ spm_extract_packet :: proc(pkt_addr: u32, reload := false) -> (m: ^Node_Mesh, ok
 				ibytes := len(indices) * size_of(u32)
 				vbuf := pool_buf(vbytes)
 				ibuf := pool_buf(ibytes)
-				copy(vbuf.ptr[:vbytes], ([^]u8)(raw_data(verts))[:vbytes])
-				copy(ibuf.ptr[:ibytes], ([^]u8)(raw_data(indices))[:ibytes])
+				gpu_write(vbuf, ([^]u8)(raw_data(verts))[:vbytes])
+				gpu_write(ibuf, ([^]u8)(raw_data(indices))[:ibytes])
 				spm_live_bufs += 2
 				spm_made_bufs += 2
 				append(&nm.chunks, Node_Chunk {

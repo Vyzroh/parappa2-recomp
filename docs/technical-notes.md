@@ -45,6 +45,17 @@ A Ryzen 5 5625U (Radeon Vega 7) ran at 4–5 FPS: 213 ms of every 217 ms frame w
 
 `runner.log` now names the memory the buffers went to, the present mode and swapchain size, the OS, CPU and RAM. When the game closes it adds a session summary (frame-time percentiles, slow frames, present time, audio underruns).
 
+### v0.2.4: GPU-only memory and fewer copies
+
+A read-only review of the renderer found two more costs on this class of GPU. Static mesh vertex and index buffers, as well as textures, still sat in uncached system memory when the host-visible device-local heap was small. Every barrier is also a full pipeline drain on AMD, so redundant copies cost more than their bytes.
+
+- Everything allocated through `pool_buf` (textures, the movie picture, static SPM meshes) now lives in pure `DEVICE_LOCAL` memory, in 64 MB blocks within half of the heap. The CPU writes into a host-visible staging ring (16 MB chunks). `stage_flush` in the frame hook issues the copies, batched by source and destination, with one transfer-to-shader barrier before the frame's draws. A chunk is reused only after the same 8-frame rule the retire list uses. `PS_VK_STAGING=0` or `PS_VK_HOSTMEM=1` turn this off.
+- Render-target snapshots are skipped when the source target has not been written since the last one (Stage 1: 6.0 down to 1.9 a frame). A draw that samples a still-valid snapshot no longer ends the render pass.
+- The copy of each frame into CPU-readable memory runs only on frames that take a `PS_SHOT` screenshot.
+- The present path skips the scan-buffer fill when the frame's copy covers it, and clears only the letterbox bars.
+
+Screenshots and audio stay byte-identical in every mode (default, `PS_VK_HOSTMEM=hot`, `PS_VK_HOSTMEM=1`, `PS_VK_STAGING=0`).
+
 ## PS2 Hardware Fixes Required
 
 These fixes, used by the developer build's emulated path, live in `patches/ps-recomp-parappa2.patch` against `ps-recomp` commit `f2b19bfe247f2da5611dd342209f8622df1d9ab1`:

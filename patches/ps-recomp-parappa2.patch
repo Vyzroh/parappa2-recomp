@@ -1,8 +1,16 @@
 diff --git a/core/audio.odin b/core/audio.odin
-index 125603e..ff5031c 100644
+index 125603e..7d7f3b4 100644
 --- a/core/audio.odin
 +++ b/core/audio.odin
-@@ -30,8 +30,9 @@ import sdl "vendor:sdl2"
+@@ -23,6 +23,7 @@ package core
+ 
+ import "core:fmt"
+ import "core:os"
++import "core:time"
+ import sdl "vendor:sdl2"
+ 
+ // Range of the output latency setting, in ms: queued sound plus the device's
+@@ -30,8 +31,9 @@ import sdl "vendor:sdl2"
  AUDIO_LATENCY_MIN :: 20
  AUDIO_LATENCY_MAX :: 250
  
@@ -14,7 +22,7 @@ index 125603e..ff5031c 100644
  
  // Largest playback rate correction that keeps the queue at its target: 0.5%,
  // about 9 cents of pitch.
-@@ -66,8 +67,19 @@ Audio_Speed :: struct {
+@@ -66,8 +68,19 @@ Audio_Speed :: struct {
  	count:     int,
  	candidate: f64,
  	sustained: bool,
@@ -34,7 +42,7 @@ index 125603e..ff5031c 100644
  audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_seconds: f64) -> f64 {
  	if expected_seconds <= 0 || elapsed_seconds <= 0 || elapsed_seconds > expected_seconds * 4 {
  		state.elapsed, state.count, state.candidate = 0, 0, 0
-@@ -85,8 +97,13 @@ audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_second
+@@ -85,8 +98,13 @@ audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_second
  		state.value, state.candidate, state.sustained = 1, 0, false
  		return state.value
  	}
@@ -50,7 +58,7 @@ index 125603e..ff5031c 100644
  		return state.value
  	}
  	// A moderate one-window delay is usually scheduler jitter. Two consecutive
-@@ -97,7 +114,7 @@ audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_second
+@@ -97,7 +115,7 @@ audio_speed_update :: proc(state: ^Audio_Speed, expected_seconds, elapsed_second
  		return state.value
  	}
  	state.value = 2 / (1 / state.candidate + 1 / target)
@@ -59,7 +67,7 @@ index 125603e..ff5031c 100644
  	return state.value
  }
  
-@@ -150,6 +167,9 @@ audio: struct {
+@@ -150,10 +168,19 @@ audio: struct {
  	// oldest first.
  	stretch_pos:  f64,
  	stretch_prev: [3][2]i16,
@@ -69,7 +77,130 @@ index 125603e..ff5031c 100644
  	stretch_buf:  [AUDIO_STRETCH_MAX][2]i16,
  	silence:      [1024][2]i16,
  	dump:         ^os.File,
-@@ -245,8 +265,16 @@ audio_push :: proc(frames: [][2]i16, speed: f64 = 1, pace: Audio_Pace = .Paced)
+ 	dump_bytes:   int,
++	// The latency last asked of audio_apply, and whether the device was lost
++	// (unplugged, or it failed) and is to be opened again (audio_service).
++	latency_ms:   int,
++	lost:         bool,
++	retry_at:     time.Tick,
++	retry_quiet:  bool,
+ }
+ 
+ // Start audio at the console's mix rate. With `device` false (headless
+@@ -190,6 +217,20 @@ audio_init :: proc(rate: int, dump := "", device := true) -> bool {
+ // more; the queue is kept at the rest.
+ audio_apply :: proc(latency_ms: int) {
+ 	assert(latency_ms >= AUDIO_LATENCY_MIN && latency_ms <= AUDIO_LATENCY_MAX)
++	audio.latency_ms = latency_ms
++	audio_open(false)
++}
++
++// Whether an output device is open (the sound is being heard).
++audio_device_open :: proc() -> bool {
++	return audio.dev != 0
++}
++
++// Open (or reopen) the device for audio.latency_ms. `quiet`: a retry after a
++// loss, which does not repeat the failure line every time.
++@(private = "file")
++audio_open :: proc(quiet: bool) {
++	latency_ms := audio.latency_ms
+ 	total := audio.rate * latency_ms / 1000
+ 	samples := 256
+ 	for samples * 2 <= total / 4 && samples < 4096 {
+@@ -205,19 +246,88 @@ audio_apply :: proc(latency_ms: int) {
+ 		channels = 2,
+ 		samples  = u16(samples),
+ 	}
++	got: sdl.AudioSpec
++	Open :: struct {
++		want, got: ^sdl.AudioSpec,
++	}
++	job := Open{&want, &got}
+ 	// Opening and closing a device call into Java on Android, and the game's
+ 	// own menu applies the latency from a game thread.
+ 	on_host_stack(proc(data: rawptr) {
++			o := (^Open)(data)
+ 			if audio.dev != 0 {
+ 				sdl.CloseAudioDevice(audio.dev)
+ 			}
+-			audio.dev = sdl.OpenAudioDevice(nil, false, (^sdl.AudioSpec)(data), nil, {})
+-		}, &want)
++			audio.dev = sdl.OpenAudioDevice(nil, false, o.want, o.got, {})
++		}, &job)
+ 	if audio.dev == 0 {
+-		fmt.eprintln("audio disabled: SDL_OpenAudioDevice:", sdl.GetError())
++		if !quiet {fmt.eprintln("audio disabled: SDL_OpenAudioDevice:", sdl.GetError())}
+ 		return
+ 	}
++	audio.lost = false
++	audio.retry_quiet = false
+ 	sdl.PauseAudioDevice(audio.dev, false)
++	// Say once per open what the device is: the driver, the outputs there are,
++	// and the format the device agreed to.
++	outs := int(sdl.GetNumAudioDevices(false))
++	names: [8]cstring
++	for i in 0 ..< min(outs, len(names)) {names[i] = sdl.GetAudioDeviceName(i32(i), false)}
++	fmt.eprintfln("audio: driver %s, %d output device(s) %v, opened the default one: wanted %d Hz / %d ch / %d samples, got %d Hz / %d ch / %d samples (format 0x%x)",
++		sdl.GetCurrentAudioDriver(), outs, names[:min(outs, len(names))], want.freq, want.channels, want.samples,
++		got.freq, got.channels, got.samples, u32(got.format))
++}
++
++// The device went away (unplugged, or the system's default changed). `id` is
++// the SDL_AudioDeviceID of the one removed; a removal of another is ignored.
++audio_device_removed :: proc(id: u32) {
++	if audio.dev == 0 || u32(audio.dev) != id {
++		fmt.eprintfln("audio: output device %d removed (not the one in use)", id)
++		return
++	}
++	fmt.eprintln("audio: the output device was removed; the sound is off until one is available")
++	audio_lose()
++}
++
++// Close the device and retry opening it (audio_service) every ~2 s, and as
++// soon as one is added (audio_retry_now).
++@(private = "file")
++audio_lose :: proc() {
++	if audio.dev != 0 {
++		on_host_stack(proc(_: rawptr) {sdl.CloseAudioDevice(audio.dev)})
++		audio.dev = 0
++	}
++	audio.lost = true
++	audio.retry_quiet = false
++	audio.retry_at = time.tick_add(time.tick_now(), 2 * time.Second)
++}
++
++// A device was added: try to open again now if the last was lost.
++audio_retry_now :: proc() {
++	if !audio.lost || !audio.ok {return}
++	fmt.eprintln("audio: an output device was added; trying to open it")
++	audio_try()
++}
++
++// Once a frame: reopen a lost device when 2 s have passed since the last try.
++audio_service :: proc() {
++	if !audio.lost || !audio.ok {return}
++	if time.tick_diff(audio.retry_at, time.tick_now()) < 0 {return}
++	audio_try()
++}
++
++@(private = "file")
++audio_try :: proc() {
++	audio_open(audio.retry_quiet)
++	if audio.dev != 0 {
++		fmt.eprintln("audio: output device reopened")
++		// A fresh device has an empty queue: start the rate control again.
++		audio.rate_ctl = {}
++		audio.step_last = 0
++	} else {
++		if !audio.retry_quiet {fmt.eprintln("audio: no output device could be opened; retrying every 2 s")}
++		audio.retry_quiet = true
++		audio.retry_at = time.tick_add(time.tick_now(), 2 * time.Second)
++	}
+ }
+ 
+ // A batch of mixed sound, at emulated speed `speed`.
+@@ -245,8 +355,16 @@ audio_push :: proc(frames: [][2]i16, speed: f64 = 1, pace: Audio_Pace = .Paced)
  		}
  	}
  	step := audio_step(&audio.rate_ctl, queued, audio.target, len(frames), audio.rate, speed)
@@ -87,7 +218,13 @@ index 125603e..ff5031c 100644
  	}
  }
  
-@@ -340,15 +368,17 @@ audio_queue :: proc(frames: [][2]i16) {
+@@ -335,20 +453,21 @@ audio_queue :: proc(frames: [][2]i16) {
+ 	bytes := len(frames) * size_of([2]i16)
+ 	if sdl.QueueAudio(audio.dev, raw_data(frames), u32(bytes)) != 0 {
+ 		fmt.eprintln("audio disabled: SDL_QueueAudio:", sdl.GetError())
+-		on_host_stack(proc(_: rawptr) {sdl.CloseAudioDevice(audio.dev)})
+-		audio.dev = 0
++		audio_lose()
  	}
  }
  
@@ -108,7 +245,7 @@ index 125603e..ff5031c 100644
  	// Frame k of the chunk, or of the previous one for k in -3 ..< 0.
  	at :: proc(frames: [][2]i16, k: int) -> [2]i16 {
  		return k < 0 ? audio.stretch_prev[3 + k] : frames[k]
-@@ -364,7 +394,7 @@ audio_resample :: proc(frames: [][2]i16, step: f64) -> [][2]i16 {
+@@ -364,7 +483,7 @@ audio_resample :: proc(frames: [][2]i16, step: f64) -> [][2]i16 {
  			audio.stretch_buf[n][c] = i16(clamp(y, -32768, 32767))
  		}
  		n += 1
@@ -18873,10 +19010,10 @@ index 5da621b..8d0e3f2 100644
  
  // Bumped by a software CLUT load that changes a word of the buffer.
 diff --git a/ps2/host/audio.odin b/ps2/host/audio.odin
-index a48a70e..f17bbbd 100644
+index a48a70e..5ce0a55 100644
 --- a/ps2/host/audio.odin
 +++ b/ps2/host/audio.odin
-@@ -5,16 +5,49 @@
+@@ -5,16 +5,59 @@
  // never exits cleanly.
  package ps2_host
  
@@ -18895,6 +19032,14 @@ index a48a70e..f17bbbd 100644
 +// (headless, muted), so those runs do not change. A game that judges by what
 +// it mixes (a rhythm game) can judge by what is heard instead.
 +audio_heard_ms: int
++
++// The compensation (latency + offset) that applies while a device is open;
++// audio_heard_ms follows it each frame, 0 while there is no device (never
++// opened, or lost and not yet back).
++@(private)
++audio_comp_ms: int
++@(private)
++audio_live: bool // a device was asked for (not headless, not muted)
 +
  @(private)
  audio_init :: proc(headless: bool) {
@@ -18924,12 +19069,26 @@ index a48a70e..f17bbbd 100644
 +		core.audio_apply(latency)
 +		off := 0
 +		if v, ok := strconv.parse_int(strings.trim_space(core.env("AUDIO_OFFSET"))); ok {off = clamp(v, -100, 200)}
-+		audio_heard_ms = max(latency + off, 0)
++		audio_live = true
++		audio_comp_ms = max(latency + off, 0)
++		audio_heard_ms = core.audio_device_open() ? audio_comp_ms : 0
 +	}
  }
  
  // Mix exactly vblank v (from 1): the game polls voice positions, so how far
-@@ -32,11 +65,24 @@ audio_frame :: proc(v: int, push: bool, speed := 1.0) {
+@@ -24,6 +67,11 @@ audio_init :: proc(headless: bool) {
+ // side instead. A netplay rerun mixes without pushing.
+ @(private)
+ audio_frame :: proc(v: int, push: bool, speed := 1.0) {
++	// Headless or muted: nothing here runs.
++	if audio_live {
++		core.audio_service()
++		audio_heard_ms = core.audio_device_open() ? audio_comp_ms : 0
++	}
+ 	n := iop.vblank_samples(u64(v))
+ 	buf := make([][2]i16, n, context.temp_allocator)
+ 	t := cpu.prof_start()
+@@ -32,11 +80,24 @@ audio_frame :: proc(v: int, push: bool, speed := 1.0) {
  	if push {core.audio_push(buf, speed)}
  }
  
@@ -19177,7 +19336,7 @@ index 0000000..366faa2
 +	for time.tick_diff(time.tick_now(), last) > 0 {intrinsics.cpu_relax()}
 +}
 diff --git a/ps2/host/platform.odin b/ps2/host/platform.odin
-index 8d77fee..5323e57 100644
+index 8d77fee..dd034b7 100644
 --- a/ps2/host/platform.odin
 +++ b/ps2/host/platform.odin
 @@ -6,6 +6,7 @@ package ps2_host
@@ -19248,7 +19407,20 @@ index 8d77fee..5323e57 100644
  	core.state_serial = string(title) // the disc serial (or name) a state file must match
  	// Map Switch-style pads by position (south face button = cross), not label.
  	sdl.SetHint(sdl.HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0")
-@@ -149,33 +176,82 @@ platform_init :: proc(title: cstring) -> bool {
+@@ -143,39 +170,93 @@ platform_init :: proc(title: cstring) -> bool {
+ 	// open no audio device (a runner may have none).
+ 	subsystems := sdl.InitFlags{.VIDEO, .AUDIO, .GAMECONTROLLER}
+ 	if core.headless {subsystems -= {.GAMECONTROLLER, .AUDIO}}
++	// Windows: draw the window at the monitor's real pixels (not stretched by
++	// the system on a scaled display). Read when the video subsystem starts.
++	when ODIN_OS == .Windows {
++		if !core.headless && sdl.GetHint(sdl.HINT_WINDOWS_DPI_AWARENESS) == nil {
++			sdl.SetHint(sdl.HINT_WINDOWS_DPI_AWARENESS, "permonitorv2")
++		}
++	}
+ 	if sdl.Init(subsystems) != 0 {
+ 		fmt.eprintln("sdl:", sdl.GetError())
+ 		return false
  	}
  	// SW=1, and every wasm build (which has no GPU GS): the software GS and
  	// SDL's renderer; otherwise the Vulkan GS at SCALE times the native
@@ -19290,9 +19462,11 @@ index 8d77fee..5323e57 100644
 -	if hw && !core.headless {flags += {.VULKAN}}
 +	if (hw || native) && !core.headless {flags += {.VULKAN}}
  	if core.headless {flags += {.HIDDEN}}
+-	win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
+-		gs.DISP_W * 2, 480 * 2, flags)
 +	if !core.headless && core.env("FULLSCREEN") == "1" {flags += sdl.WINDOW_FULLSCREEN_DESKTOP}
- 	win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
- 		gs.DISP_W * 2, 480 * 2, flags)
++	win_w, win_h := window_size()
++	win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, win_w, win_h, flags)
  	if win == nil {
  		fmt.eprintln("SDL_CreateWindow:", sdl.GetError())
  		return false
@@ -19308,8 +19482,7 @@ index 8d77fee..5323e57 100644
 +		fmt.eprintln("host: Vulkan unavailable for the port's renderer; falling back to multi-threaded Software GS renderer")
 +		native = false
 +		sdl.DestroyWindow(win)
-+		win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
-+			gs.DISP_W * 2, 480 * 2, flags - {.VULKAN})
++		win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, win_w, win_h, flags - {.VULKAN})
 +		if win == nil {
 +			fmt.eprintln("SDL_CreateWindow:", sdl.GetError())
 +			return false
@@ -19321,8 +19494,7 @@ index 8d77fee..5323e57 100644
 +		hw = false
 +		sdl.DestroyWindow(win)
 +		sw_flags := flags - {.VULKAN}
-+		win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
-+			gs.DISP_W * 2, 480 * 2, sw_flags)
++		win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, win_w, win_h, sw_flags)
 +		if win == nil {
 +			fmt.eprintln("SDL_CreateWindow:", sdl.GetError())
 +			return false
@@ -19341,7 +19513,7 @@ index 8d77fee..5323e57 100644
  		// No flags when windowed: SDL takes an accelerated renderer first and
  		// falls back to software where none is (as psx/host's window does).
  		ren = sdl.CreateRenderer(win, -1, core.headless ? {.SOFTWARE} : {})
-@@ -190,13 +266,22 @@ platform_init :: proc(title: cstring) -> bool {
+@@ -190,28 +271,46 @@ platform_init :: proc(title: cstring) -> bool {
  		}
  	}
  	gs.snap_regions(core.snap_add_bytes)
@@ -19365,7 +19537,18 @@ index 8d77fee..5323e57 100644
  	// Also loads community mappings for pads SDL does not know
  	// (gamecontrollerdb.txt).
  	core.input_init(false)
-@@ -208,10 +293,12 @@ platform_init :: proc(title: cstring) -> bool {
+ 	core.input_bind_standard()
+ 	core.input_bind_keys_standard()
++	if !core.headless {
++		n := int(sdl.NumJoysticks())
++		fmt.eprintfln("input: %d joystick/controller device(s) at startup", n)
++		for i in 0 ..< n {
++			fmt.eprintfln("input:   %d: %s%s", i, sdl.JoystickNameForIndex(i32(i)), sdl.IsGameController(i32(i)) ? "" : " (not a known game controller)")
++		}
++	}
+ 	if v, ok := strconv.parse_int(core.env("PLAYERS")); ok {
+ 		forced_players = clamp(v, 1, iop.MAX_PLAYERS)
+ 		for i in 0 ..< forced_players {iop.pads[i].connected = true}
  	}
  	if !net_init() {return false}
  	// Snapshot and rollback runs draw every frame (gs.replays).
@@ -19379,7 +19562,7 @@ index 8d77fee..5323e57 100644
  		// The GPU GS's back end runs on its own thread; PS_GST=0 keeps it on
  		// the EE thread (A/B and debugging).
  		if hw && core.env("GST") != "0" && gs.gst_start() {
-@@ -221,6 +308,8 @@ platform_init :: proc(title: cstring) -> bool {
+@@ -221,6 +320,8 @@ platform_init :: proc(title: cstring) -> bool {
  	// The boot chains Boot.vblank after this (ps2/boot.odin): set here
  	// only, never after.
  	kernel.vblank_hook = vblank_frame
@@ -19388,7 +19571,7 @@ index 8d77fee..5323e57 100644
  	probe_init()
  	audio_init(core.headless)
  	last = time.tick_now()
-@@ -261,21 +350,27 @@ quit_hook: proc()
+@@ -261,49 +362,105 @@ quit_hook: proc()
  @(private)
  quit :: proc(code: int) -> ! {
  	iop.mcraw_flush_all() // the card's last changes, before anything else can fail
@@ -19421,7 +19604,37 @@ index 8d77fee..5323e57 100644
  	os.exit(code)
  }
  
-@@ -284,26 +379,41 @@ vblank_frame :: proc() {
++// The initial window size: the largest whole or half multiple of 640x480 (up
++// to 2x, the usual) that fits in 90% of the usable area of the display the
++// window opens on, at least 1x. Logs the display, its refresh rate and DPI
++// and the size chosen. Headless: 2x, as ever, and no log.
++@(private)
++window_size :: proc() -> (w, h: i32) {
++	if core.headless {return gs.DISP_W * 2, 480 * 2}
++	disp := i32(0) // WINDOWPOS_CENTERED opens on the primary display
++	bounds: sdl.Rect
++	mode: sdl.DisplayMode
++	ddpi, hdpi, vdpi: f32
++	have_b := sdl.GetDisplayUsableBounds(disp, &bounds) == 0
++	have_m := sdl.GetCurrentDisplayMode(disp, &mode) == 0
++	have_d := sdl.GetDisplayDPI(disp, &ddpi, &hdpi, &vdpi) == 0
++	mult := f64(2)
++	if have_b && bounds.w > 0 && bounds.h > 0 {
++		fit := min(f64(bounds.w) * 0.9 / gs.DISP_W, f64(bounds.h) * 0.9 / 480)
++		fit = f64(int(fit * 2)) / 2 // down to a half step
++		mult = clamp(fit, 1, 2)
++	}
++	w, h = i32(f64(gs.DISP_W) * mult), i32(480 * mult)
++	fmt.eprintfln("display: %q, usable area %dx%d at %d,%d, %d Hz (%dx%d), DPI %.0f (scale %.2fx)",
++		sdl.GetDisplayName(disp), bounds.w if have_b else 0, bounds.h if have_b else 0, bounds.x, bounds.y,
++		mode.refresh_rate if have_m else 0, mode.w if have_m else 0, mode.h if have_m else 0,
++		ddpi if have_d else 0, hdpi / 96 if have_d else 1)
++	fmt.eprintfln("window: %dx%d (%.1fx 640x480)", w, h, mult)
++	return
++}
++
+ @(private)
+ vblank_frame :: proc() {
  	// Nothing outlives a frame in the temp arena; without this it grows
  	// with every DMA transfer gathered into it.
  	free_all(context.temp_allocator)
@@ -19438,6 +19651,12 @@ index 8d77fee..5323e57 100644
  	ev: sdl.Event
  	for sdl.PollEvent(&ev) {
  		if ev.type == .QUIT {quit(0)}
++		#partial switch ev.type {
++		case .AUDIODEVICEREMOVED:
++			if ev.adevice.iscapture == 0 {core.audio_device_removed(ev.adevice.which)}
++		case .AUDIODEVICEADDED:
++			if ev.adevice.iscapture == 0 {core.audio_retry_now()}
++		}
  		// Hotplug; also fires at startup for pads already plugged in.
  		core.input_event(ev)
 -		if ev.type == .KEYDOWN {state_key(ev.key)}
@@ -19469,7 +19688,7 @@ index 8d77fee..5323e57 100644
  		return
  	}
  	input_poll()
-@@ -314,14 +424,28 @@ vblank_frame :: proc() {
+@@ -314,14 +471,28 @@ vblank_frame :: proc() {
  		core.net_hash(xxhash.XXH3_64_with_seed(iop.iop_hle, xxhash.XXH3_64_with_seed(iop.iop_ram, xxhash.XXH3_64_default(mem.ram))))
  	}
  	audio_frame(vblank, !rerun, audio_host_speed())
@@ -19503,7 +19722,7 @@ index 8d77fee..5323e57 100644
  		// A screen scanout kept as it was is in the texture already, unless
  		// a frame since (a rerun) filled it without an upload.
  		if gs.scan_fresh || tex_stale {sdl.UpdateTexture(tex, nil, &gs.screen, gs.DISP_W * 4)}
-@@ -333,6 +457,7 @@ vblank_frame :: proc() {
+@@ -333,6 +504,7 @@ vblank_frame :: proc() {
  	} else if gs.scan_fresh {
  		tex_stale = true
  	}
@@ -19511,7 +19730,7 @@ index 8d77fee..5323e57 100644
  	cpu.prof_end(.PRESENT, pt)
  	core.compat_vblank(u64(vblank), w > 0 && h > 0, mem.ram)
  	if vblog[1] > 0 && frame >= vblog[0] && frame <= vblog[1] {vblog_line(w, h)}
-@@ -345,7 +470,7 @@ vblank_frame :: proc() {
+@@ -345,7 +517,7 @@ vblank_frame :: proc() {
  		state_keys_frame()
  		if rbtest[1] > 0 {rbtest_frame()}
  		if stats && frame % STATS_FRAMES == 0 {print_stats()}
@@ -19520,7 +19739,7 @@ index 8d77fee..5323e57 100644
  		// DUMP=<dir>: the guest clock and EE and IOP memory per presented
  		// frame (with DUMP_HASH=1, their hashes in <dir>/hashes.tsv, so two
  		// runs can be diffed for the first frame they diverge).
-@@ -401,6 +526,7 @@ vblank_frame :: proc() {
+@@ -401,6 +573,7 @@ vblank_frame :: proc() {
  	length := time.Second * 1001 / time.Duration(pace * 1000)
  	nudge: time.Duration
  	if l, n, ok := display_pace(now); ok {length, nudge = l, n}
@@ -19528,7 +19747,7 @@ index 8d77fee..5323e57 100644
  	length += time.Duration(f64(length) * f64(core.net_stretch()))
  	// An absolute deadline: sleep overshoot must not add up, or the game runs
  	// under 60 Hz and the sound queue drains. Far behind, start again from now.
-@@ -412,8 +538,11 @@ vblank_frame :: proc() {
+@@ -412,8 +585,11 @@ vblank_frame :: proc() {
  		core.audio_settle()
  		if late > length {last = now}
  	}
@@ -19541,7 +19760,7 @@ index 8d77fee..5323e57 100644
  }
  
  // STATS=1: every STATS_FRAMES presented frames, host frame rate and the
-@@ -475,13 +604,20 @@ print_stats :: proc() {
+@@ -475,13 +651,20 @@ print_stats :: proc() {
  	@(static) pace0, rb0: time.Duration
  	@(static) audio_total0: f64
  	@(static) audio_samples0: int
@@ -19566,7 +19785,7 @@ index 8d77fee..5323e57 100644
  	if t0 == {} {
  		fmt.eprintfln("stats: band spin %d", gs.BAND_SPIN)
  		// The first line has no window: faults so far, from boot or a state load.
-@@ -505,6 +641,12 @@ print_stats :: proc() {
+@@ -505,6 +688,12 @@ print_stats :: proc() {
  		audio_samples := audio_speed_samples - audio_samples0
  		avg_audio_speed := (audio_speed_total - audio_total0) / f64(max(audio_samples, 1))
  		fmt.eprintfln("  audio dry %d dropped %d low %.0f ms speed %.0f%%", a.dry, a.dropped, a.low_ms, avg_audio_speed * 100)
@@ -19579,7 +19798,7 @@ index 8d77fee..5323e57 100644
  		// The sections' clock (cpu.prof_now) spans the same wall as secs.
  		wall := 1000 * secs / f64(STATS_FRAMES)
  		share := wall / f64(max(tsc - tsc0, 1))
-@@ -522,17 +664,29 @@ print_stats :: proc() {
+@@ -522,17 +711,29 @@ print_stats :: proc() {
  			wall - pace_ms - rb_ms - f64(cpu.prof_top - top0) * share, rb_ms)
  		for p in cpu.Prof {fmt.eprintf("  %v %.2f", p, f64(cpu.prof[p] - prof0[p]) * share)}
  		fmt.eprintfln("  pace %.2f", pace_ms)
@@ -19609,7 +19828,7 @@ index 8d77fee..5323e57 100644
  		if gs.haz_on {
  			st := gs.band_stats
  			per := 1 / f64(STATS_FRAMES)
-@@ -541,11 +695,15 @@ print_stats :: proc() {
+@@ -541,11 +742,15 @@ print_stats :: proc() {
  				f64(st.haz_read - haz0.haz_read) * per, f64(st.haz_hoist - haz0.haz_hoist) * per,
  				f64(st.haz_snap - haz0.haz_snap) * per, f64(st.haz_ordered - haz0.haz_ordered) * per)
  		}
@@ -19627,7 +19846,7 @@ index 8d77fee..5323e57 100644
  	fault0, patch0 = core.fastmem_faults, core.fastmem_patched
  	t0, cyc0, idle0, spin0, tsc0, prof0 = now, cpu.state.cycles, kernel.idle_cycles, cpu.spin_cycles, tsc, cpu.prof
  	top0, pace0, rb0 = cpu.prof_top, stats_pace, rb
-@@ -653,6 +811,7 @@ rbtest_frame :: proc() {
+@@ -653,6 +858,7 @@ rbtest_frame :: proc() {
  // A headless run reads no other picture.
  @(private)
  readout_due :: proc() -> bool {
@@ -19635,7 +19854,7 @@ index 8d77fee..5323e57 100644
  	if next_shot < len(shots) && shots[next_shot] == vblank {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) == core.frames) || core.compat_sample_due(u64(vblank))
  }
-@@ -662,6 +821,7 @@ readout_due :: proc() -> bool {
+@@ -662,6 +868,7 @@ readout_due :: proc() -> bool {
  // game that fills its buffers over several frames has them full when read.
  @(private)
  draw_due :: proc() -> bool {
@@ -19643,7 +19862,7 @@ index 8d77fee..5323e57 100644
  	if next_shot < len(shots) && shots[next_shot] - vblank <= SHOT_WARMUP {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) + SHOT_WARMUP >= core.frames) ||
  		core.compat_sample_near(u64(vblank), SHOT_WARMUP)
-@@ -671,11 +831,21 @@ draw_due :: proc() -> bool {
+@@ -671,11 +878,21 @@ draw_due :: proc() -> bool {
  // row stride, width and height.
  @(private)
  screen_picture :: proc(w, h: int) -> (px: []u32, stride, pw, ph: int) {
@@ -19668,7 +19887,7 @@ index 8d77fee..5323e57 100644
  }
  
  // The picture on screen as the disc's thumbnail (core.thumb_save), when the
-@@ -716,9 +886,122 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
+@@ -716,9 +933,122 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
  	fmt.eprintln("video: wrote", path)
  }
  
@@ -25898,10 +26117,10 @@ index 51cc75d..3a264cb 100644
  		fmt.eprintfln("native: %s: %s", name, msg)
 diff --git a/ps2/present/present.odin b/ps2/present/present.odin
 new file mode 100644
-index 0000000..9dce903
+index 0000000..9b26e1e
 --- /dev/null
 +++ b/ps2/present/present.odin
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,390 @@
 +#+build !wasi
 +// The host's picture output on Vulkan, shared by the renderers and knowing
 +// none of them: the instance, surface and device (core/vulkan.odin's), the
@@ -26144,6 +26363,7 @@ index 0000000..9dce903
 +	acquire: vk.Semaphore,
 +	scan:    core.Vk_Buf, // the frame's picture, RGBA8, w x h, rows packed
 +	w, h:    int,
++	fill_pending: bool, // scan not yet set to opaque black: scan_prepare or frame_end does it
 +}
 +
 +@(private)
@@ -26159,6 +26379,7 @@ index 0000000..9dce903
 +	read:       core.Vk_Buf, // host copy of the shown scan, made on first use
 +	read_cmd:   vk.CommandBuffer,
 +	read_fence: vk.Fence,
++	black:      core.Vk_Buf, // zeroed host memory the letterbox bars are copied from (window only)
 +}
 +
 +// Make the frame slots, for pictures of up to w x h pixels (after open).
@@ -26186,10 +26407,66 @@ index 0000000..9dce903
 +	s := &fr.slots[fr.cur]
 +	core.vk_begin(s.cmd, s.fence)
 +	s.w, s.h = w, h
-+	vk.CmdFillBuffer(s.cmd, s.scan.buf, 0, vk.DeviceSize(w * h * 4), 0xff000000)
-+	core.vk_barrier(s.cmd)
++	s.fill_pending = true
 +	fr.open = true
 +	return s.cmd, s.scan.buf
++}
++
++// Opaque black into the open frame's scan buffer, once.
++@(private)
++scan_fill :: proc(s: ^Frame) {
++	if !s.fill_pending {return}
++	s.fill_pending = false
++	vk.CmdFillBuffer(s.cmd, s.scan.buf, 0, vk.DeviceSize(s.w * s.h * 4), 0xff000000)
++	core.vk_barrier(s.cmd)
++}
++
++// A renderer about to write the open frame's scan buffer calls this first,
++// with whether its writes cover all of it: the black fill that gives
++// the scan its opaque background is then not recorded. Without the call
++// (the renderer wrote nothing, or does not know) frame_end fills it.
++scan_prepare :: proc(covers: bool) {
++	if !fr.open {return}
++	s := &fr.slots[fr.cur]
++	if covers {s.fill_pending = false} else {scan_fill(s)}
++}
++
++// Black into the bars around the 4:3 rectangle of swapchain image dst
++// (UNDEFINED -> TRANSFER_DST_OPTIMAL), the only parts the blit leaves unwritten.
++@(private)
++image_begin_bars :: proc(cmd: vk.CommandBuffer, dst: vk.Image, ox, oy, dw, dh: i32) {
++	image_barrier(cmd, dst, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
++	W, H := i32(core.vkc.swap_ext.width), i32(core.vkc.swap_ext.height)
++	bars := [4][4]i32 {
++		{0, 0, ox, H}, // x, y, w, h
++		{ox + dw, 0, W - ox - dw, H},
++		{ox, 0, dw, oy},
++		{ox, oy + dh, dw, H - oy - dh},
++	}
++	need := 0
++	for b in bars {
++		if b[2] > 0 && b[3] > 0 {need = max(need, int(b[2]) * int(b[3]) * 4)}
++	}
++	if need == 0 {return}
++	if fr.black.size < need {
++		if fr.black.buf != 0 {
++			vk.DeviceWaitIdle(core.vkc.device)
++			vk.DestroyBuffer(core.vkc.device, fr.black.buf, nil)
++			vk.FreeMemory(core.vkc.device, fr.black.mem, nil)
++		}
++		fr.black = core.vk_buf_create(need, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
++		for i in 0 ..< need {([^]u8)(fr.black.ptr)[i] = 0}
++	}
++	for b in bars {
++		if b[2] <= 0 || b[3] <= 0 {continue}
++		region := vk.BufferImageCopy {
++			imageSubresource = {aspectMask = {.COLOR}, layerCount = 1},
++			imageOffset      = {b[0], b[1], 0},
++			imageExtent      = {u32(b[2]), u32(b[3]), 1},
++		}
++		vk.CmdCopyBufferToImage(cmd, fr.black.buf, dst, .TRANSFER_DST_OPTIMAL, 1, &region)
++	}
++	// The blit writes elsewhere: the bars and the picture do not overlap.
 +}
 +
 +// End the frame frame_begin began: submit it, presenting its picture in the
@@ -26198,14 +26475,15 @@ index 0000000..9dce903
 +	assert(fr.open, "present: frame_end without frame_begin")
 +	fr.open = false
 +	s := &fr.slots[fr.cur]
++	scan_fill(s)
 +	core.vk_barrier(s.cmd)
 +	img: u32
 +	acquired := false
 +	if show {img, acquired = acquire(s.acquire)}
 +	if acquired {
 +		dst := image(img)
-+		image_begin(s.cmd, dst)
 +		ox, oy, dw, dh := fit()
++		image_begin_bars(s.cmd, dst, ox, oy, dw, dh)
 +		blit(s.cmd, s.scan.buf, u32(s.w), u32(s.h), fr.stage, dst, ox, oy, dw, dh)
 +		image_end(s.cmd, dst)
 +	}

@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:os"
 import vk "vendor:vulkan"
 import "ps:core"
+import present "ps:ps2/present"
 
 Blend :: enum u8 {
 	Opaque, // no blending
@@ -120,6 +121,8 @@ Target :: struct {
 	tex_buf:      core.Vk_Buf, // 1x RGBA8 snapshot for target-as-texture sampling
 	tex_ready:    bool,
 	fresh:        bool, // never drawn: cleared at first use
+	gen:          u64, // bumped each time the GPU may write the colour image (render pass, copy dest, init)
+	snap_gen:     u64, // gen when tex_buf last took a snapshot; equal to gen: tex_buf is current
 }
 
 COLOR_FMT :: vk.Format.R16G16B16A16_SFLOAT // colour 0..1 for 0..255, alpha 1.0 for 0x80 (unclamped)
@@ -547,6 +550,7 @@ ensure_target_init :: proc(cmd: vk.CommandBuffer, t: ^Target) {
 	dr := vk.ImageSubresourceRange{aspectMask = {.DEPTH}, levelCount = 1, layerCount = 1}
 	vk.CmdClearColorImage(cmd, t.color, .TRANSFER_DST_OPTIMAL, &cv, 1, &cr)
 	vk.CmdClearDepthStencilImage(cmd, t.depth, .TRANSFER_DST_OPTIMAL, &dv, 1, &dr)
+	t.gen += 1
 	img_barrier(cmd, t.color, {.COLOR}, .TRANSFER_DST_OPTIMAL, .COLOR_ATTACHMENT_OPTIMAL)
 	img_barrier(cmd, t.depth, {.DEPTH}, .TRANSFER_DST_OPTIMAL, .DEPTH_ATTACHMENT_OPTIMAL)
 	t.fresh = false
@@ -559,6 +563,9 @@ TARGET_TEX_H :: 256
 snapshot_target_tex :: proc(cmd: vk.CommandBuffer, src_fbp: Target_Id) -> vk.DeviceAddress {
 	st := target(src_fbp)
 	ensure_target_init(cmd, st)
+	if st.tex_ready && st.snap_gen == st.gen {
+		return st.tex_buf.addr
+	}
 	if st.tex_buf.buf == 0 {
 		sz := TARGET_TEX_W * TARGET_TEX_H * 4
 		st.tex_buf = core.vk_buf_create(sz, {.TRANSFER_DST, .STORAGE_BUFFER}, {.DEVICE_LOCAL})
@@ -585,6 +592,7 @@ snapshot_target_tex :: proc(cmd: vk.CommandBuffer, src_fbp: Target_Id) -> vk.Dev
 	vk.CmdCopyImageToBuffer(cmd, g.out, .TRANSFER_SRC_OPTIMAL, st.tex_buf.buf, 1, &rg)
 	core.vk_barrier(cmd)
 	st.tex_ready = true
+	st.snap_gen = st.gen
 	return st.tex_buf.addr
 }
 
@@ -600,6 +608,7 @@ frame_hook :: proc(cmd: vk.CommandBuffer, scan: vk.Buffer, w, h: int, fbp_blocks
 		clear_dynamic_array(&g.verts)
 		clear_dynamic_array(&g.draws)
 	}
+	stage_flush(cmd) // staged texture and mesh bytes, before the draws that read them
 	if len(g.draws) > 0 {record(cmd)}
 	shown_id, known := known_target(fbp_blocks)
 	t := &g.targets[shown_id]
@@ -622,9 +631,10 @@ frame_hook :: proc(cmd: vk.CommandBuffer, scan: vk.Buffer, w, h: int, fbp_blocks
 		imageSubresource = {aspectMask = {.COLOR}, layerCount = 1},
 		imageExtent      = {u32(sw), u32(sh), 1},
 	}
-	vk.CmdCopyImageToBuffer(cmd, g.out, .TRANSFER_SRC_OPTIMAL, g.read.buf, 1, &rg)
+	if shot_due_now() {vk.CmdCopyImageToBuffer(cmd, g.out, .TRANSFER_SRC_OPTIMAL, g.read.buf, 1, &rg)}
 	if r.mode != .Native {return false}
 	// The scanout buffer is w x h; the frame's top left part of it.
+	present.scan_prepare(int(sw) >= w && int(sh) >= h) // the copy below covers the scan: no black fill first
 	rg.bufferRowLength = u32(w)
 	rg.imageExtent = {u32(min(int(sw), w)), u32(min(int(sh), h)), 1}
 	vk.CmdCopyImageToBuffer(cmd, g.out, .TRANSFER_SRC_OPTIMAL, scan, 1, &rg)
@@ -675,6 +685,7 @@ record :: proc(cmd: vk.CommandBuffer) {
 			dx1 := clamp(d.copy_dst[0] + d.copy_src[2], 0, FRAME_W) * i32(g.scale)
 			dy1 := clamp(d.copy_dst[1] + d.copy_src[3], 0, FRAME_H) * i32(g.scale)
 			if sx1 > sx0 && sy1 > sy0 && dx1 > dx0 && dy1 > dy0 {
+				dt.gen += 1
 				img_barrier(cmd, st.color, {.COLOR}, .COLOR_ATTACHMENT_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
 				if dt.color != st.color {
 					img_barrier(cmd, dt.color, {.COLOR}, .COLOR_ATTACHMENT_OPTIMAL, .TRANSFER_DST_OPTIMAL)
@@ -719,6 +730,7 @@ record :: proc(cmd: vk.CommandBuffer) {
 			storeOp     = .STORE,
 		}
 		t.fresh = false
+		t.gen += 1 // the pass below may write this target's colour
 		ri := vk.RenderingInfo {
 			sType                = .RENDERING_INFO,
 			renderArea           = {extent = ext},
@@ -734,7 +746,11 @@ record :: proc(cmd: vk.CommandBuffer) {
 		first_in_pass := true
 		for i < len(g.draws) && g.draws[i].fbp == fbp && g.draws[i].kind != .Copy {
 			if !first_in_pass && (g.draws[i].kind == .Tri || g.draws[i].kind == .Mesh3D) && g.draws[i].mat.tme && g.draws[i].mat.use_target {
-				break
+				// A snapshot of another target that is still current needs no pass break.
+				sst := &g.targets[g.draws[i].mat.src_fbp]
+				if g.draws[i].mat.src_fbp == fbp || !sst.tex_ready || sst.snap_gen != sst.gen {break}
+				g.draws[i].tex = sst.tex_buf.addr
+				g.draws[i].tsize = {TARGET_TEX_W, TARGET_TEX_H}
 			}
 			first_in_pass = false
 			d := &g.draws[i]

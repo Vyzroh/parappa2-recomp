@@ -61,7 +61,10 @@
         "Video/scale": "auto",
         "Video/fullscreen": "false",
         "Audio/muted": "false",
-        "Audio/volume": "100"
+        "Audio/volume": "100",
+        "Audio/latency_ms": "40",
+        "Audio/offset_ms": "0",
+        "General/show_fps": "false"
       }
     }
   ],
@@ -127,6 +130,51 @@
       },
       "defaults": {
         "Audio/volume": "100"
+      }
+    },
+    {
+      "id": "offset",
+      "group": "Audio",
+      "label": "Tap Timing Offset",
+      "help": "Extra delay your PC adds after the game, in ms (Bluetooth headphones often need 100 to 200). Raise it if you have to tap early, lower it if you tap late.",
+      "slider": {
+        "key": "Audio/offset_ms",
+        "min": -100,
+        "max": 200,
+        "step": 5,
+        "format": "%d ms"
+      },
+      "defaults": {
+        "Audio/offset_ms": "0"
+      }
+    },
+    {
+      "id": "latency",
+      "group": "Audio",
+      "label": "Audio Buffer",
+      "help": "Sound queued ahead of the speakers, in ms. Lower is snappier; raise it if you hear crackles.",
+      "slider": {
+        "key": "Audio/latency_ms",
+        "min": 20,
+        "max": 250,
+        "step": 5,
+        "format": "%d ms"
+      },
+      "defaults": {
+        "Audio/latency_ms": "40"
+      }
+    },
+    {
+      "id": "fps",
+      "group": "Display",
+      "label": "Show Frame Rate",
+      "help": "Show the frame rate and frame pacing in the window title (F3 toggles it in the game).",
+      "choices": [
+        { "label": "Off", "set": { "General/show_fps": "false" } },
+        { "label": "On", "set": { "General/show_fps": "true" } }
+      ],
+      "defaults": {
+        "General/show_fps": "false"
       }
     }
   ],

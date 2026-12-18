@@ -20,11 +20,38 @@ Without RecompLauncher
 Your saves, settings and logs are in the ".local" folder inside this
 folder. Keep it when you update.
 
-Keys
-----
+Needs a GPU with Vulkan 1.3. If the game will not start, update your
+graphics driver.
+
+Controls
+--------
+Gamepad: A/B/X/Y = Cross/Circle/Square/Triangle, LB/RB = L1/R1,
+         LT/RT = L2/R2, D-Pad and left stick = D-Pad, Start/Back = Start/Select
+
+Keyboard:
+Arrow keys    D-Pad
+Z X A S       Cross, Circle, Square, Triangle
+Q W           L1, R1
+1 2           L2, R2
+Enter / Right Shift   Start / Select
 F3            show/hide FPS and frame timing in the window title
 F9            screenshot
 F11/Alt+Enter fullscreen
+
+Settings
+--------
+.local\config.ini is created on the first launch, with every setting at
+its default and a comment on each:
+
+    [Video]   scale (auto or 1-8), fullscreen (true/false)
+    [Audio]   muted (true/false), volume (0-100),
+              latency_ms (20-250, default 40), offset_ms (-100..200, default 0)
+    [General] show_fps (true/false)
+
+A PS_ environment variable of the same setting (PS_SCALE, PS_AUDIO_LATENCY,
+PS_AUDIO_OFFSET, PS_FPS ...) wins over the file. Start with
+--user-dir=<folder> to keep the .local data somewhere else (for example when
+the game is in Program Files and cannot write there).
 
 Problems?
 ---------
@@ -36,5 +63,5 @@ details, start the game from Command Prompt in this folder with:
     PaRappa2Runner.exe
 
 Tap timing feels off (for example with Bluetooth audio)? Set
-PS_AUDIO_OFFSET=<ms> before starting: raise it if you have to tap early,
-lower it if late.
+offset_ms in config.ini (or PS_AUDIO_OFFSET=<ms> before starting): raise it
+if you have to tap early, lower it if late.

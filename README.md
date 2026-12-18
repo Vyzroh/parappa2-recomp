@@ -95,8 +95,25 @@ Override defaults in `settings.tsv` or via environment variables:
 | `PS_AUDIO_OFFSET` | `0` | Extra tap-timing calibration in ms (`-100`–`200`): raise it if you have to tap early (e.g. Bluetooth audio), lower it if late |
 | `PS_FPS` | `0` | Set `1` to start with the frame-rate readout on (`F3` toggles it) |
 | `PS_VK_HOSTMEM` | `0` | Set `1` to keep the renderer's buffers in system memory instead of GPU memory the CPU can write; `hot` tests the small-heap mode (diagnostic) |
+| `PS_VK_STAGING` | `1` | Set `0` to stop copying textures and meshes into GPU-only memory (diagnostic) |
 
 Memory card saves are stored locally in `.local/cards/`.
+
+### `config.ini` (release runner)
+
+The runner writes a commented `{data}/config.ini` with these defaults on the first launch, if there is none. A matching environment variable or command-line option wins over the file.
+
+| Section / key | Default | Same as |
+|---|---|---|
+| `[Video]` `scale` | `auto` | `PS_SCALE` / `--scale` (`auto` or `1`–`8`) |
+| `[Video]` `fullscreen` | `false` | `PS_FULLSCREEN` / `--fullscreen`, `--windowed` |
+| `[Audio]` `muted` | `false` | `PS_MUTE` / `--mute`, `--no-mute` |
+| `[Audio]` `volume` | `100` | `PS_VOLUME` / `--volume` (`0`–`100`) |
+| `[Audio]` `latency_ms` | `40` | `PS_AUDIO_LATENCY` (`20`–`250`) |
+| `[Audio]` `offset_ms` | `0` | `PS_AUDIO_OFFSET` (`-100`–`200`) |
+| `[General]` `show_fps` | `false` | `PS_FPS` |
+
+The game needs a GPU with Vulkan 1.3 (update the graphics driver if it will not start). If `{data}/Logs` cannot be written, `runner.log` goes to `%TEMP%\PaRappa2Runner\` instead.
 
 ## Controls
 
