@@ -734,7 +734,7 @@ index eccb99b..eccc363 100644
  
  // The longest value a row keeps, in bytes; a longer row is skipped.
 diff --git a/core/vulkan.odin b/core/vulkan.odin
-index a643e78..0a6c5bd 100644
+index a643e78..30e839f 100644
 --- a/core/vulkan.odin
 +++ b/core/vulkan.odin
 @@ -7,6 +7,8 @@ package core
@@ -746,7 +746,7 @@ index a643e78..0a6c5bd 100644
  import vk "vendor:vulkan"
  
  Vk_Buf :: struct {
-@@ -39,6 +41,15 @@ vkc: struct {
+@@ -39,6 +41,21 @@ vkc: struct {
  	// Fragment shader pixel interlock is on: needed, or wanted and the
  	// device has it with storage images of extended formats (on then too).
  	interlock:  bool,
@@ -756,13 +756,19 @@ index a643e78..0a6c5bd 100644
 +	// The device's subPixelPrecisionBits: how finely the rasterizer places
 +	// a vertex inside a pixel.
 +	sub_px_bits: u32,
++	// The queue family's timestampValidBits (0: no timestamps) and the
++	// device's timestampPeriod (ns per tick).
++	ts_bits:    u32,
++	ts_period:  f32,
++	// VK_EXT_memory_budget is on (vk_mem_budget reads the heaps' budgets).
++	mem_budget: bool,
 +	pipe_cache:      vk.PipelineCache,
 +	pipe_cache_path: string,
 +	pipe_cache_size: int,
  }
  
  // Report a failed call; false when it failed.
-@@ -125,11 +136,21 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -125,11 +142,21 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  	}
  	devs := make([]vk.PhysicalDevice, n, context.temp_allocator)
  	vk.EnumeratePhysicalDevices(vkc.instance, &n, raw_data(devs))
@@ -784,7 +790,7 @@ index a643e78..0a6c5bd 100644
  		lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
  			sType = .PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT,
  		}
-@@ -137,13 +158,24 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -137,13 +164,24 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  			sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
  			pNext = &lock,
  		}
@@ -810,7 +816,7 @@ index a643e78..0a6c5bd 100644
  		qn: u32
  		vk.GetPhysicalDeviceQueueFamilyProperties(d, &qn, nil)
  		qs := make([]vk.QueueFamilyProperties, qn, context.temp_allocator)
-@@ -155,22 +187,64 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -155,22 +193,72 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  				vk.GetPhysicalDeviceSurfaceSupportKHR(d, u32(i), vkc.surface, &present)
  				if !present {continue}
  			}
@@ -877,10 +883,34 @@ index a643e78..0a6c5bd 100644
 +	)
 +	vkc.integrated = props.deviceType == .INTEGRATED_GPU
 +	vkc.sub_px_bits = props.limits.subPixelPrecisionBits
++	{
++		qn: u32
++		vk.GetPhysicalDeviceQueueFamilyProperties(vkc.phys, &qn, nil)
++		qs := make([]vk.QueueFamilyProperties, qn, context.temp_allocator)
++		vk.GetPhysicalDeviceQueueFamilyProperties(vkc.phys, &qn, raw_data(qs))
++		if int(vkc.family) < len(qs) {vkc.ts_bits = qs[vkc.family].timestampValidBits}
++		vkc.ts_period = props.limits.timestampPeriod
++	}
  	vk.GetPhysicalDeviceMemoryProperties(vkc.phys, &vkc.mem_props)
  	ne: u32
  	vk.EnumerateDeviceExtensionProperties(vkc.phys, nil, &ne, nil)
-@@ -191,21 +265,41 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -188,24 +276,57 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+ 		vk.GetPhysicalDeviceFeatures2(vkc.phys, &f2)
+ 		vkc.local_read = bool(read.dynamicRenderingLocalRead)
+ 	}
++	for &e in eps {
++		if cstring(&e.extensionName[0]) == "VK_EXT_memory_budget" {vkc.mem_budget = true}
++	}
++	// For reports from a tester's machine: the device's ids and kind, the API
++	// and driver versions, the driver's conformance, and the timestamps.
++	fmt.eprintfln(
++		"gpu: device %04x:%04x %v, api %d.%d.%d, driver id %v version 0x%x (conformance %d.%d.%d.%d), timestamps %d bits at %.2f ns per tick, memory budget %s",
++		props.vendorID, props.deviceID, props.deviceType,
++		props.apiVersion >> 22, (props.apiVersion >> 12) & 0x3ff, props.apiVersion & 0xfff,
++		drv.driverID, props.driverVersion,
++		drv.conformanceVersion.major, drv.conformanceVersion.minor, drv.conformanceVersion.subminor, drv.conformanceVersion.patch,
++		vkc.ts_bits, vkc.ts_period, vkc.mem_budget ? "on" : "not supported",
++	)
  	read.pNext = nil
  	have: vk.PhysicalDeviceFeatures
  	vk.GetPhysicalDeviceFeatures(vkc.phys, &have)
@@ -932,7 +962,7 @@ index a643e78..0a6c5bd 100644
  	}
  
  	lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
-@@ -227,6 +321,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -227,6 +348,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		sType               = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
  		pNext               = &v13,
  		bufferDeviceAddress = true,
@@ -940,7 +970,7 @@ index a643e78..0a6c5bd 100644
  	}
  	f2 := vk.PhysicalDeviceFeatures2 {
  		sType = .PHYSICAL_DEVICE_FEATURES_2,
-@@ -235,7 +330,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -235,7 +357,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  			independentBlend         = true,
  			fragmentStoresAndAtomics = true,
  			shaderInt64              = b32(vkc.wide),
@@ -949,7 +979,18 @@ index a643e78..0a6c5bd 100644
  		},
  	}
  	prio: f32 = 1
-@@ -275,9 +370,56 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -245,8 +367,9 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+ 		queueCount       = 1,
+ 		pQueuePriorities = &prio,
+ 	}
+-	exts: [3]cstring
++	exts: [4]cstring
+ 	n_exts: u32
++	if vkc.mem_budget {exts[n_exts] = "VK_EXT_memory_budget"; n_exts += 1}
+ 	if vkc.interlock {exts[n_exts] = "VK_EXT_fragment_shader_interlock"; n_exts += 1}
+ 	if vkc.local_read {exts[n_exts] = vk.KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME; n_exts += 1}
+ 	if vkc.surface != 0 {exts[n_exts] = "VK_KHR_swapchain"; n_exts += 1}
+@@ -275,9 +398,56 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		vk_release()
  		return false
  	}
@@ -1006,7 +1047,7 @@ index a643e78..0a6c5bd 100644
  // Undo vk_instance and vk_device, or as much of them as was made: the
  // command pool, device, surface and instance destroyed and the loader
  // unloaded, so a caller whose device would not do starts again clean (or
-@@ -285,9 +427,11 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -285,9 +455,11 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  vk_release :: proc() {
  	if vkc.device != nil {
  		vk.DeviceWaitIdle(vkc.device)
@@ -1018,7 +1059,7 @@ index a643e78..0a6c5bd 100644
  	if vkc.instance != nil {
  		if vkc.surface != 0 {vk.DestroySurfaceKHR(vkc.instance, vkc.surface, nil)}
  		vk.DestroyInstance(vkc.instance, nil)
-@@ -407,7 +551,7 @@ vk_compute_pipeline :: proc(code: []u8, layout: vk.PipelineLayout) -> (p: vk.Pip
+@@ -407,7 +579,7 @@ vk_compute_pipeline :: proc(code: []u8, layout: vk.PipelineLayout) -> (p: vk.Pip
  		stage = {sType = .PIPELINE_SHADER_STAGE_CREATE_INFO, stage = {.COMPUTE}, module = m, pName = "main"},
  		layout = layout,
  	}
@@ -1027,15 +1068,43 @@ index a643e78..0a6c5bd 100644
  	return
  }
  
-@@ -483,7 +627,7 @@ vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: [
+@@ -483,12 +655,35 @@ vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: [
  		pDynamicState       = &dyn,
  		layout              = layout,
  	}
 -	vk_check(vk.CreateGraphicsPipelines(vkc.device, 0, 1, &info, nil, &p), "vkCreateGraphicsPipelines")
 +	vk_check(vk.CreateGraphicsPipelines(vkc.device, vkc.pipe_cache, 1, &info, nil, &p), "vkCreateGraphicsPipelines")
++	return
++}
++
++// vk_barrier calls so far (frame diagnostics take the difference).
++vk_barriers: int
++
++// Each memory heap's budget and usage in bytes (VK_EXT_memory_budget), the
++// heap count; 0 heaps without the extension.
++vk_mem_budget :: proc() -> (budget, usage: [vk.MAX_MEMORY_HEAPS]u64, heaps: int) {
++	if !vkc.mem_budget || vkc.phys == nil {return}
++	b := vk.PhysicalDeviceMemoryBudgetPropertiesEXT {
++		sType = .PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
++	}
++	p2 := vk.PhysicalDeviceMemoryProperties2 {
++		sType = .PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
++		pNext = &b,
++	}
++	vk.GetPhysicalDeviceMemoryProperties2(vkc.phys, &p2)
++	heaps = int(p2.memoryProperties.memoryHeapCount)
++	for i in 0 ..< heaps {
++		budget[i], usage[i] = u64(b.heapBudget[i]), u64(b.heapUsage[i])
++	}
  	return
  }
  
+ // Make every command before visible to every command after.
+ vk_barrier :: proc(cmd: vk.CommandBuffer) {
++	vk_barriers += 1
+ 	mb := vk.MemoryBarrier {
+ 		sType         = .MEMORY_BARRIER,
+ 		srcAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
 diff --git a/docs/testing.md b/docs/testing.md
 index 4e86da9..7b6395d 100644
 --- a/docs/testing.md
@@ -19118,10 +19187,10 @@ index a48a70e..5ce0a55 100644
  }
 diff --git a/ps2/host/fpshud.odin b/ps2/host/fpshud.odin
 new file mode 100644
-index 0000000..09e7718
+index 0000000..d37bd14
 --- /dev/null
 +++ b/ps2/host/fpshud.odin
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,149 @@
 +// Frame-pacing readout in the window title. PS_FPS=1 turns it on at start;
 +// F3 toggles it. Twice a second the title shows, over the last half second:
 +// the presented frame rate and speed against NTSC's 59.94 Hz, the frame
@@ -19173,6 +19242,19 @@ index 0000000..09e7718
 +HUD_BINS :: 400
 +@(private)
 +HUD_BIN_MS :: 0.5
++
++// Where the host's time went in the current vblank_frame, for a renderer's
++// own profile (the port's render/gputime.odin reads it from Boot.vblank,
++// after the frame): when it began, and the ms spent in the audio frame and
++// the pacing sleep. Always kept; two clock reads a frame.
++phase: struct {
++	start:    time.Tick,
++	audio_ms: f64,
++	pace_ms:  f64,
++}
++
++@(private)
++phase_begin :: proc() {phase = {start = time.tick_now()}}
 +
 +hud_init :: proc(title: cstring, on: bool) {
 +	hud.title = strings.clone(string(title))
@@ -19336,7 +19418,7 @@ index 0000000..366faa2
 +	for time.tick_diff(time.tick_now(), last) > 0 {intrinsics.cpu_relax()}
 +}
 diff --git a/ps2/host/platform.odin b/ps2/host/platform.odin
-index 8d77fee..dd034b7 100644
+index 8d77fee..29b8616 100644
 --- a/ps2/host/platform.odin
 +++ b/ps2/host/platform.odin
 @@ -6,6 +6,7 @@ package ps2_host
@@ -19571,7 +19653,7 @@ index 8d77fee..dd034b7 100644
  	probe_init()
  	audio_init(core.headless)
  	last = time.tick_now()
-@@ -261,49 +362,105 @@ quit_hook: proc()
+@@ -261,49 +362,106 @@ quit_hook: proc()
  @(private)
  quit :: proc(code: int) -> ! {
  	iop.mcraw_flush_all() // the card's last changes, before anything else can fail
@@ -19635,6 +19717,7 @@ index 8d77fee..dd034b7 100644
 +
  @(private)
  vblank_frame :: proc() {
++	phase_begin()
  	// Nothing outlives a frame in the temp arena; without this it grows
  	// with every DMA transfer gathered into it.
  	free_all(context.temp_allocator)
@@ -19688,13 +19771,16 @@ index 8d77fee..dd034b7 100644
  		return
  	}
  	input_poll()
-@@ -314,14 +471,28 @@ vblank_frame :: proc() {
+@@ -313,15 +471,31 @@ vblank_frame :: proc() {
+ 	if core.net_hash_due() {
  		core.net_hash(xxhash.XXH3_64_with_seed(iop.iop_hle, xxhash.XXH3_64_with_seed(iop.iop_ram, xxhash.XXH3_64_default(mem.ram))))
  	}
++	t_audio := time.tick_now()
  	audio_frame(vblank, !rerun, audio_host_speed())
 -	gs.skip_present = rerun
 -	gs.skip_readout = core.headless && !readout_due()
 -	gs.skip_wanted = core.headless && !draw_due()
++	phase.audio_ms = time.duration_milliseconds(time.tick_since(t_audio))
 +	when !core.NATIVE_ONLY {
 +		gs.skip_present = rerun
 +		gs.skip_readout = core.headless && !readout_due()
@@ -19722,7 +19808,7 @@ index 8d77fee..dd034b7 100644
  		// A screen scanout kept as it was is in the texture already, unless
  		// a frame since (a rerun) filled it without an upload.
  		if gs.scan_fresh || tex_stale {sdl.UpdateTexture(tex, nil, &gs.screen, gs.DISP_W * 4)}
-@@ -333,6 +504,7 @@ vblank_frame :: proc() {
+@@ -333,6 +507,7 @@ vblank_frame :: proc() {
  	} else if gs.scan_fresh {
  		tex_stale = true
  	}
@@ -19730,7 +19816,7 @@ index 8d77fee..dd034b7 100644
  	cpu.prof_end(.PRESENT, pt)
  	core.compat_vblank(u64(vblank), w > 0 && h > 0, mem.ram)
  	if vblog[1] > 0 && frame >= vblog[0] && frame <= vblog[1] {vblog_line(w, h)}
-@@ -345,7 +517,7 @@ vblank_frame :: proc() {
+@@ -345,7 +520,7 @@ vblank_frame :: proc() {
  		state_keys_frame()
  		if rbtest[1] > 0 {rbtest_frame()}
  		if stats && frame % STATS_FRAMES == 0 {print_stats()}
@@ -19739,7 +19825,7 @@ index 8d77fee..dd034b7 100644
  		// DUMP=<dir>: the guest clock and EE and IOP memory per presented
  		// frame (with DUMP_HASH=1, their hashes in <dir>/hashes.tsv, so two
  		// runs can be diffed for the first frame they diverge).
-@@ -401,6 +573,7 @@ vblank_frame :: proc() {
+@@ -401,6 +576,7 @@ vblank_frame :: proc() {
  	length := time.Second * 1001 / time.Duration(pace * 1000)
  	nudge: time.Duration
  	if l, n, ok := display_pace(now); ok {length, nudge = l, n}
@@ -19747,20 +19833,21 @@ index 8d77fee..dd034b7 100644
  	length += time.Duration(f64(length) * f64(core.net_stretch()))
  	// An absolute deadline: sleep overshoot must not add up, or the game runs
  	// under 60 Hz and the sound queue drains. Far behind, start again from now.
-@@ -412,8 +585,11 @@ vblank_frame :: proc() {
+@@ -412,8 +588,12 @@ vblank_frame :: proc() {
  		core.audio_settle()
  		if late > length {last = now}
  	}
 -	if d := time.tick_diff(now, last); d > 0 {time.sleep(d)}
 +	if d := time.tick_diff(now, last); d > 0 {
 +		pace_sleep(d, last)
++		phase.pace_ms = time.duration_milliseconds(time.tick_since(now))
 +	}
  	if stats || core.gamedata.on {stats_pace += time.tick_since(now)}
 +	if !core.headless {hud_frame()}
  }
  
  // STATS=1: every STATS_FRAMES presented frames, host frame rate and the
-@@ -475,13 +651,20 @@ print_stats :: proc() {
+@@ -475,13 +655,20 @@ print_stats :: proc() {
  	@(static) pace0, rb0: time.Duration
  	@(static) audio_total0: f64
  	@(static) audio_samples0: int
@@ -19785,7 +19872,7 @@ index 8d77fee..dd034b7 100644
  	if t0 == {} {
  		fmt.eprintfln("stats: band spin %d", gs.BAND_SPIN)
  		// The first line has no window: faults so far, from boot or a state load.
-@@ -505,6 +688,12 @@ print_stats :: proc() {
+@@ -505,6 +692,12 @@ print_stats :: proc() {
  		audio_samples := audio_speed_samples - audio_samples0
  		avg_audio_speed := (audio_speed_total - audio_total0) / f64(max(audio_samples, 1))
  		fmt.eprintfln("  audio dry %d dropped %d low %.0f ms speed %.0f%%", a.dry, a.dropped, a.low_ms, avg_audio_speed * 100)
@@ -19798,7 +19885,7 @@ index 8d77fee..dd034b7 100644
  		// The sections' clock (cpu.prof_now) spans the same wall as secs.
  		wall := 1000 * secs / f64(STATS_FRAMES)
  		share := wall / f64(max(tsc - tsc0, 1))
-@@ -522,17 +711,29 @@ print_stats :: proc() {
+@@ -522,17 +715,29 @@ print_stats :: proc() {
  			wall - pace_ms - rb_ms - f64(cpu.prof_top - top0) * share, rb_ms)
  		for p in cpu.Prof {fmt.eprintf("  %v %.2f", p, f64(cpu.prof[p] - prof0[p]) * share)}
  		fmt.eprintfln("  pace %.2f", pace_ms)
@@ -19828,7 +19915,7 @@ index 8d77fee..dd034b7 100644
  		if gs.haz_on {
  			st := gs.band_stats
  			per := 1 / f64(STATS_FRAMES)
-@@ -541,11 +742,15 @@ print_stats :: proc() {
+@@ -541,11 +746,15 @@ print_stats :: proc() {
  				f64(st.haz_read - haz0.haz_read) * per, f64(st.haz_hoist - haz0.haz_hoist) * per,
  				f64(st.haz_snap - haz0.haz_snap) * per, f64(st.haz_ordered - haz0.haz_ordered) * per)
  		}
@@ -19846,7 +19933,7 @@ index 8d77fee..dd034b7 100644
  	fault0, patch0 = core.fastmem_faults, core.fastmem_patched
  	t0, cyc0, idle0, spin0, tsc0, prof0 = now, cpu.state.cycles, kernel.idle_cycles, cpu.spin_cycles, tsc, cpu.prof
  	top0, pace0, rb0 = cpu.prof_top, stats_pace, rb
-@@ -653,6 +858,7 @@ rbtest_frame :: proc() {
+@@ -653,6 +862,7 @@ rbtest_frame :: proc() {
  // A headless run reads no other picture.
  @(private)
  readout_due :: proc() -> bool {
@@ -19854,7 +19941,7 @@ index 8d77fee..dd034b7 100644
  	if next_shot < len(shots) && shots[next_shot] == vblank {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) == core.frames) || core.compat_sample_due(u64(vblank))
  }
-@@ -662,6 +868,7 @@ readout_due :: proc() -> bool {
+@@ -662,6 +872,7 @@ readout_due :: proc() -> bool {
  // game that fills its buffers over several frames has them full when read.
  @(private)
  draw_due :: proc() -> bool {
@@ -19862,7 +19949,7 @@ index 8d77fee..dd034b7 100644
  	if next_shot < len(shots) && shots[next_shot] - vblank <= SHOT_WARMUP {return true}
  	return (core.compat.on && core.frames > 0 && u64(vblank) + SHOT_WARMUP >= core.frames) ||
  		core.compat_sample_near(u64(vblank), SHOT_WARMUP)
-@@ -671,11 +878,21 @@ draw_due :: proc() -> bool {
+@@ -671,11 +882,21 @@ draw_due :: proc() -> bool {
  // row stride, width and height.
  @(private)
  screen_picture :: proc(w, h: int) -> (px: []u32, stride, pw, ph: int) {
@@ -19887,7 +19974,7 @@ index 8d77fee..dd034b7 100644
  }
  
  // The picture on screen as the disc's thumbnail (core.thumb_save), when the
-@@ -716,9 +933,122 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
+@@ -716,9 +937,122 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
  	fmt.eprintln("video: wrote", path)
  }
  
@@ -26117,10 +26204,10 @@ index 51cc75d..3a264cb 100644
  		fmt.eprintfln("native: %s: %s", name, msg)
 diff --git a/ps2/present/present.odin b/ps2/present/present.odin
 new file mode 100644
-index 0000000..9b26e1e
+index 0000000..a1f071d
 --- /dev/null
 +++ b/ps2/present/present.odin
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,413 @@
 +#+build !wasi
 +// The host's picture output on Vulkan, shared by the renderers and knowing
 +// none of them: the instance, surface and device (core/vulkan.odin's), the
@@ -26133,6 +26220,7 @@ index 0000000..9b26e1e
 +package ps2_present
 +
 +import "core:fmt"
++import "core:time"
 +import sdl "vendor:sdl2"
 +import vk "vendor:vulkan"
 +import "ps:core"
@@ -26382,6 +26470,19 @@ index 0000000..9b26e1e
 +	black:      core.Vk_Buf, // zeroed host memory the letterbox bars are copied from (window only)
 +}
 +
++// A renderer's profiling hooks (no effect when unset). frame_end_hook runs
++// in frame_end after the picture's last commands, before the submit, with
++// the frame's command buffer: the place for a final timestamp. times holds
++// the host milliseconds the last frame_begin / frame_end spent waiting for
++// the slot's fence, acquiring, submitting and presenting.
++frame_end_hook: proc(cmd: vk.CommandBuffer)
++times: struct {
++	fence, acquire, submit, present: f64,
++}
++
++@(private)
++ms_since :: proc(t0: time.Tick) -> f64 {return time.duration_milliseconds(time.tick_since(t0))}
++
 +// Make the frame slots, for pictures of up to w x h pixels (after open).
 +frames_init :: proc(w, h: int) {
 +	fr.max_w, fr.max_h = w, h
@@ -26405,7 +26506,9 @@ index 0000000..9b26e1e
 +	assert(!fr.open, "present: frame_begin twice")
 +	assert(w > 0 && h > 0 && w <= fr.max_w && h <= fr.max_h, "present: picture larger than frames_init's")
 +	s := &fr.slots[fr.cur]
++	t0 := time.tick_now()
 +	core.vk_begin(s.cmd, s.fence)
++	times.fence = ms_since(t0)
 +	s.w, s.h = w, h
 +	s.fill_pending = true
 +	fr.open = true
@@ -26479,7 +26582,9 @@ index 0000000..9b26e1e
 +	core.vk_barrier(s.cmd)
 +	img: u32
 +	acquired := false
++	t0 := time.tick_now()
 +	if show {img, acquired = acquire(s.acquire)}
++	times.acquire = ms_since(t0)
 +	if acquired {
 +		dst := image(img)
 +		ox, oy, dw, dh := fit()
@@ -26487,8 +26592,13 @@ index 0000000..9b26e1e
 +		blit(s.cmd, s.scan.buf, u32(s.w), u32(s.h), fr.stage, dst, ox, oy, dw, dh)
 +		image_end(s.cmd, dst)
 +	}
++	if frame_end_hook != nil {frame_end_hook(s.cmd)}
++	t1 := time.tick_now()
 +	core.vk_submit(s.cmd, s.fence, acquired ? s.acquire : 0, acquired ? image_done(img) : 0)
++	times.submit = ms_since(t1)
++	t2 := time.tick_now()
 +	if acquired {queue_present(img)}
++	times.present = ms_since(t2)
 +	fr.shown = fr.cur
 +	fr.cur = (fr.cur + 1) % FRAMES
 +}

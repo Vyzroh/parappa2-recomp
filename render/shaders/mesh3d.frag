@@ -18,6 +18,7 @@ layout(location = 2) in float zdep;
 layout(location = 3) flat in uint zclamp;
 layout(location = 4) noperspective in vec3 bary;
 layout(location = 5) flat in uint tri_id;
+layout(location = 6) flat in uint rec_off; // this draw's MeshUBO in the frame's records (mesh3d.vert)
 layout(location = 0) out vec4 outc;
 
 struct MeshVert {
@@ -38,7 +39,22 @@ layout(buffer_reference, scalar) readonly buffer MeshUBO {
 	mat4        mat1;
 	uint64_t    mip[8];
 	mat4        clip;
+	uint64_t    tex;      // offset 320: what sprite.frag takes from the push constants
+	ivec2       tsize;
+	uint        flags;    // TME 1, FST 2, bilinear 4, TCC 8, TFX << 4 (2 bits), render target 64
+	uint        wrap;     // WMS | WMT << 2
+	ivec4       region;   // MINU, MAXU, MINV, MAXV
+	uint        atest;    // ATE | ATST << 1 | AREF << 4 | AFAIL << 12
+	uint        first;
 };
+
+uint64_t rec_addr() { return uint64_t(pc.verts) + uint64_t(rec_off); }
+
+// The draw's texture and test state, from its record (main).
+Texels m_tex;
+ivec2 m_tsize;
+uint m_flags, m_wrap, m_atest;
+ivec4 m_region;
 
 // Program 0x6d8's clipper (VU1 0x23a0, 0x1f18): the triangle's corners are cut in
 // clip space against the screen box, planes +z, +x, +y, -y, -x, -z in turn, keeping
@@ -48,7 +64,7 @@ layout(buffer_reference, scalar) readonly buffer MeshUBO {
 // the triangle's corners; a corner a (weights of the three corners in clip space) is
 // a * w / dot(a, w) on the screen.
 vec4 cut_colour() {
-	MeshUBO u = MeshUBO(uint64_t(pc.verts));
+	MeshUBO u = MeshUBO(rec_addr());
 	vec4 Q[9], C[9];
 	vec3 A[9];
 	vec3 w3;
@@ -115,7 +131,7 @@ vec4 cut_colour() {
 // the w = 0 clip does not. Corners in front are snapped to 1/16 pixel as VU1's ftoi4,
 // except in a triangle VU1 cuts: the GS gets the cut polygon's corners, not these.
 float plane_depth() {
-	MeshUBO u = MeshUBO(uint64_t(pc.verts));
+	MeshUBO u = MeshUBO(rec_addr());
 	float s = max(pc.scale, 1.0);
 	vec2 g = vec2(2048.0, 2048.0 + u.params.w) - 0.5 / s + gl_FragCoord.xy / s - pc.target * 0.5;
 	mat3 m;
@@ -138,28 +154,28 @@ int wrap1(int x, int size, uint mode, int lo, int hi) {
 }
 
 vec4 texel_of(Texels tb, ivec2 sz, ivec4 rg, int x, int y) {
-	x = wrap1(x, sz.x, pc.wrap & 3u, rg.x, rg.y);
-	y = wrap1(y, sz.y, (pc.wrap >> 2) & 3u, rg.z, rg.w);
+	x = wrap1(x, sz.x, m_wrap & 3u, rg.x, rg.y);
+	y = wrap1(y, sz.y, (m_wrap >> 2) & 3u, rg.z, rg.w);
 	uint t = tb.t[y * sz.x + x];
 	vec4 v = vec4(uvec4(t, t >> 8, t >> 16, t >> 24) & 0xffu);
 	// A render target holds alpha as a/128 on the UNORM scale: back to the PS2's.
-	if ((pc.flags & 64u) != 0u) v.a = floor(v.a * 128.0 / 255.0 + 0.5);
+	if ((m_flags & 64u) != 0u) v.a = floor(v.a * 128.0 / 255.0 + 0.5);
 	return v;
 }
 
 vec4 texel(int x, int y) {
-	return texel_of(pc.tex, pc.tsize, pc.region, x, y);
+	return texel_of(m_tex, m_tsize, m_region, x, y);
 }
 
 // Level n's sample as the GS takes it under mipmapping: bilinear with 8-bit
 // weights from texel centres at .5 (less 1/512), blended in integers.
 ivec4 mip_level(MeshMip m, int n, vec2 st, bool bilinear) {
-	ivec2 sz = max(pc.tsize >> n, ivec2(1));
+	ivec2 sz = max(m_tsize >> n, ivec2(1));
 	// Region clamp bounds are in level-0 texels: the GS shifts them per level.
-	ivec4 rg = pc.region;
-	if ((pc.wrap & 3u) == 2u) rg.xy >>= n;
-	if (((pc.wrap >> 2) & 3u) == 2u) rg.zw >>= n;
-	Texels tb = n == 0 ? pc.tex : Texels(m.lvl[n - 1]);
+	ivec4 rg = m_region;
+	if ((m_wrap & 3u) == 2u) rg.xy >>= n;
+	if (((m_wrap >> 2) & 3u) == 2u) rg.zw >>= n;
+	Texels tb = n == 0 ? m_tex : Texels(m.lvl[n - 1]);
 	vec2 uv = st * vec2(sz);
 	if (!bilinear) {
 		ivec2 i = ivec2(floor(uv));
@@ -187,16 +203,28 @@ int gs_lod(MeshMip m, float q) {
 }
 
 void main() {
+	MeshUBO r = MeshUBO(rec_addr());
+	m_tex = Texels(r.tex);
+	m_tsize = r.tsize;
+	m_flags = r.flags;
+	m_wrap = r.wrap;
+	m_region = r.region;
+	m_atest = r.atest;
 	// The plane's depth clamped as the GS clamps Z, or the fixed-function depth.
+	// Z_FIXED (mesh3d_z_fixed.frag.spv) is for draws with no zclamp 1 triangle or
+	// no use for the depth (core.odin's draw_mesh3d): without the export the GPU
+	// may test depth before this shader runs (AMD's early-Z and Hi-Z).
+#ifndef Z_FIXED
 	gl_FragDepth = (zclamp & 1u) != 0u ? plane_depth() : gl_FragCoord.z;
+#endif
 	// The GS truncates its Gouraud colour per pixel; a triangle VU1 cut (mesh3d.vert)
 	// takes the clipped polygon's.
 	vec4 vc0 = (zclamp & 2u) != 0u ? cut_colour() : floor(col);
 	vec4 c = vc0;
-	if ((pc.flags & 1u) != 0u) {
+	if ((m_flags & 1u) != 0u) {
 		vec4 t;
-		MeshMip m = MeshMip(uint64_t(pc.verts));
-		if ((pc.flags & 2u) == 0u && m.lod.z > 0.5) {
+		MeshMip m = MeshMip(rec_addr());
+		if ((m_flags & 2u) == 0u && m.lod.z > 0.5) {
 			uint md = uint(m.lod.w);
 			// Q is 1/w: gl_FragCoord.w.
 			int lod = gs_lod(m, gl_FragCoord.w);
@@ -219,8 +247,8 @@ void main() {
 				}
 			}
 		} else {
-			vec2 uv = (pc.flags & 2u) != 0u ? stq.xy : stq.xy / stq.z * vec2(pc.tsize);
-			if ((pc.flags & 4u) != 0u) {
+			vec2 uv = (m_flags & 2u) != 0u ? stq.xy : stq.xy / stq.z * vec2(m_tsize);
+			if ((m_flags & 4u) != 0u) {
 				// The GS's bilinear: texel centres at .5, 4-bit weights.
 				vec2 f = uv - 0.5;
 				ivec2 i = ivec2(floor(f));
@@ -232,8 +260,8 @@ void main() {
 				t = texel(i.x, i.y);
 			}
 		}
-		bool tcc = (pc.flags & 8u) != 0u;
-		uint tfx = (pc.flags >> 4) & 3u;
+		bool tcc = (m_flags & 8u) != 0u;
+		uint tfx = (m_flags >> 4) & 3u;
 		vec4 vc = vc0;
 		if (tfx == 0u) {          // modulate
 			c.rgb = t.rgb * vc.rgb / 128.0;
@@ -250,9 +278,9 @@ void main() {
 		}
 		c = floor(c);
 	}
-	if ((pc.atest & 1u) != 0u && ((pc.atest >> 12) & 3u) == 0u) {
-		uint atst = (pc.atest >> 1) & 7u;
-		int aref = int((pc.atest >> 4) & 0xffu);
+	if ((m_atest & 1u) != 0u && ((m_atest >> 12) & 3u) == 0u) {
+		uint atst = (m_atest >> 1) & 7u;
+		int aref = int((m_atest >> 4) & 0xffu);
 		int a = int(c.a);
 		bool pass = false;
 		if (atst == 1u) pass = true;

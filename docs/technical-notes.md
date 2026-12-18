@@ -56,6 +56,17 @@ A read-only review of the renderer found two more costs on this class of GPU. St
 
 Screenshots and audio stay byte-identical in every mode (default, `PS_VK_HOSTMEM=hot`, `PS_VK_HOSTMEM=1`, `PS_VK_STAGING=0`).
 
+### v0.2.5: early depth test, merged draws, GPU timing
+
+A survey of AMD's guidance and other PS2 ports pointed at three more costs: shader depth writes, draw count and barriers.
+
+- `mesh3d.frag` wrote `gl_FragDepth` on every pixel, to reproduce the GS clamping Z where Vulkan would clip. Any depth write from the shader turns off AMD's early and hierarchical Z for the whole draw. A second fragment variant (`mesh3d_z_fixed.frag.spv`, built with `-DZ_FIXED`) leaves the write out. `draw_mesh3d` picks it when the draw cannot hold a clamped triangle or its depth cannot matter. The proof is `z_in_range` (`render/model3d.odin`), a conservative test of each chunk's position box (`render/spm.odin`) against the draw's transform. It answers false on NaN, infinity or w near 0. In the regression runs 75–96% of 3D draws use the variant. Per-triangle plane coefficients and `depthClampEnable` were tried and dropped, because they change depth values.
+- Each SPM strip chunk was its own `vkCmdDraw`. Stage 1 averaged 4,898 3D draws a frame for about 9,700 triangles. Adjacent 3D draws with the same pipeline, scissor and blend constant now merge into one draw. The per-chunk texture, flags, wrap and alpha-test state moves into a per-draw record that the shaders reach through a per-triangle offset table. Order is unchanged, so blending is exact. Stage 1 now issues 628 3D draws a frame (peak 10,885 down to 1,643).
+- `runner.log` gains `gpu:` lines with GPU timestamps per pass (uploads, 3D, 2D, snapshots, copies, final present chain), plus `cpu:` lines that split the frame into guest code, audio, record, submit, acquire, present and pacing. Both give average and 99th percentile every 60 s and at exit. `diag:` lines add the GPU, driver and API version, render scale and formats, `VK_EXT_memory_budget` heap usage, AC/battery and the Windows power plan and power mode, and per-frame draws, triangles, snapshots, staging bytes and full barriers. `PS_GPU_TIMING=0` turns the timestamps off.
+- Render targets stay RGBA16F. Alpha above the GS's 0x80 is stored above 1.0 and read back by the `Lerp_Ad` blend (depth of field, wipes), so RGBA8 would change output.
+
+Screenshots and audio stay byte-identical.
+
 ## PS2 Hardware Fixes Required
 
 These fixes, used by the developer build's emulated path, live in `patches/ps-recomp-parappa2.patch` against `ps-recomp` commit `f2b19bfe247f2da5611dd342209f8622df1d9ab1`:

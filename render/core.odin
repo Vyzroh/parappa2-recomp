@@ -73,8 +73,18 @@ Mesh_UBO :: struct {
 	mat1:      [16]f32,          // offset 128: node model matrix for REFMAP
 	mip_tex:   [6]vk.DeviceAddress, // offset 192: texels of mip levels 1..6 (mesh3d.frag)
 	mip_lod:   [4]f32,           // offset 240: 2^L, K, MXL (0: no mipmapping), MMAG | MMIN << 1 | LCM << 4
-	clip:      [16]f32,          // offset 256: the VU1 clip matrix * mat1 (mesh3d.vert drops triangles it flags; 320B total)
+	clip:      [16]f32,          // offset 256: the VU1 clip matrix * mat1 (mesh3d.vert drops triangles it flags)
+	// Filled by record(): what a 2D draw pushes, per draw, so that adjacent 3D
+	// draws share one vkCmdDraw (mesh3d.frag reads these, not the push constants).
+	tex:       vk.DeviceAddress, // offset 320
+	tsize:     [2]i32,           // offset 328
+	flags:     u32,              // offset 336
+	wrap:      u32,              // offset 340
+	region:    [4]i32,           // offset 344
+	atest:     u32,              // offset 360
+	first:     u32,              // offset 364: the draw's first vertex in the frame's 3D vertex range (368B total)
 }
+#assert(size_of(Mesh_UBO) == 368 && offset_of(Mesh_UBO, tex) == 320 && offset_of(Mesh_UBO, first) == 364)
 
 Push :: struct {
 	verts:  vk.DeviceAddress,
@@ -112,6 +122,8 @@ Draw :: struct {
 	ubo:          Mesh_UBO,
 	is_line:      bool,
 	cull:         u8, // 0=none, 1=back, 2=front
+	z_fixed:      bool, // Mesh3D: its pixels' depth is the fixed-function one (draw_mesh3d)
+	vstart:       int, // Mesh3D: its first vertex index (record; whole triangles, in draw order)
 }
 
 Target :: struct {
@@ -133,6 +145,8 @@ stats: struct {
 	draws:   int,
 	frames:  int,
 	missing: int, // draws or loads the native side could not do
+	mesh3d:  int, // 3D draws, and those drawn without the depth export
+	mesh3d_z_fixed: int,
 }
 
 g: struct {
@@ -140,7 +154,7 @@ g: struct {
 	scale:          int,
 	layout:         vk.PipelineLayout,
 	pipes:          map[[4]u8]vk.Pipeline, // blend, ztest, zwrite, rgb_only|alpha_only<<1
-	pipes3d:        map[[6]u8]vk.Pipeline, // blend, ztest, zwrite, rgb_only|alpha_only<<1, is_line, cull
+	pipes3d:        map[[6]u8]vk.Pipeline, // blend, ztest, zwrite, rgb_only|alpha_only<<1|z_fixed<<2, is_line, cull
 	vert, frag:     []u8,
 	targets:          [Target_Id]Target,
 	native_fbp:       [Target_Id]bool,
@@ -160,6 +174,7 @@ SPRITE_VERT :: #load("shaders/sprite.vert.spv")
 SPRITE_FRAG :: #load("shaders/sprite.frag.spv")
 MESH3D_VERT :: #load("shaders/mesh3d.vert.spv")
 MESH3D_FRAG :: #load("shaders/mesh3d.frag.spv")
+MESH3D_FRAG_Z_FIXED :: #load("shaders/mesh3d_z_fixed.frag.spv") // mesh3d.frag with -DZ_FIXED: no gl_FragDepth
 
 // Whether the device does what this renderer asks of it, from the device's
 // own limits and format support (AMD and Intel drivers differ from NVIDIA's
@@ -277,10 +292,13 @@ pipeline :: proc(m: Material) -> vk.Pipeline {
 }
 
 @(private)
-pipeline3d :: proc(m: Material, is_line: bool, cull: u8) -> vk.Pipeline {
-	key := [6]u8{u8(m.blend), u8(m.ztest), u8(m.zwrite), u8(m.rgb_only) | (u8(m.alpha_only) << 1), u8(is_line), cull}
+pipeline3d :: proc(m: Material, is_line: bool, cull: u8, z_fixed: bool) -> vk.Pipeline {
+	key := [6]u8{u8(m.blend), u8(m.ztest), u8(m.zwrite), u8(m.rgb_only) | (u8(m.alpha_only) << 1) | (u8(z_fixed) << 2), u8(is_line), cull}
 	if p, ok := g.pipes3d[key]; ok {return p}
-	vm, fm := core.vk_shader_module(MESH3D_VERT), core.vk_shader_module(MESH3D_FRAG)
+	// Without the depth export (gl_FragDepth) the GPU may test depth before the
+	// fragment shader runs (AMD's early-Z and Hi-Z): z_fixed draws, whose pixels
+	// would export the fixed-function depth anyway.
+	vm, fm := core.vk_shader_module(MESH3D_VERT), core.vk_shader_module(z_fixed ? MESH3D_FRAG_Z_FIXED : MESH3D_FRAG)
 	defer {
 		vk.DestroyShaderModule(core.vkc.device, vm, nil)
 		vk.DestroyShaderModule(core.vkc.device, fm, nil)
@@ -427,8 +445,16 @@ clear_depth :: proc(fbp: Target_Id) {
 }
 
 // Draw a 3D mesh using mesh3d.vert + mesh3d.frag.
-draw_mesh3d :: proc(fbp: Target_Id, mat: Material, ubo: Mesh_UBO, vert_count: int, is_line: bool, cull: u8) {
+// in_range: the caller has shown that mesh3d.vert sets zclamp 1 on none of its
+// triangles (model3d.odin's z_in_range).
+draw_mesh3d :: proc(fbp: Target_Id, mat: Material, ubo: Mesh_UBO, vert_count: int, is_line: bool, cull: u8, in_range := false) {
 	if vert_count <= 0 {return}
+	// mesh3d.frag exports the fixed-function depth except on zclamp 1 triangles,
+	// which only indexed triangle draws in perspective have (not SCREEN, mode 1,
+	// nor the line quads, mode 3); and the depth does nothing where the test is
+	// off, or always passes and nothing is written.
+	mode := ubo.uv_scroll.w
+	no_zclamp := in_range || (mode > 0.5 && mode < 1.5) || (mode > 2.5 && mode < 3.5) || ubo.indices == 0
 	d := Draw {
 		kind    = .Mesh3D,
 		fbp     = fbp,
@@ -437,6 +463,7 @@ draw_mesh3d :: proc(fbp: Target_Id, mat: Material, ubo: Mesh_UBO, vert_count: in
 		ubo     = ubo,
 		is_line = is_line,
 		cull    = cull,
+		z_fixed = no_zclamp || mat.ztest == .Off || (mat.ztest == .Always && !mat.zwrite),
 	}
 	if mat.tme {
 		if !mat.use_target && mat.tex.psm == 0 {
@@ -461,6 +488,9 @@ draw_mesh3d :: proc(fbp: Target_Id, mat: Material, ubo: Mesh_UBO, vert_count: in
 	mark_fbp_native(fbp, true)
 	touch_target(fbp)
 	stats.draws += 1
+	stats.mesh3d += 1
+	if d.z_fixed {stats.mesh3d_z_fixed += 1}
+	diag_mesh3d(vert_count, is_line)
 }
 
 // A clear of the frame at fbp to black and depth 0, as double-buffer swap does.
@@ -566,6 +596,8 @@ snapshot_target_tex :: proc(cmd: vk.CommandBuffer, src_fbp: Target_Id) -> vk.Dev
 	if st.tex_ready && st.snap_gen == st.gen {
 		return st.tex_buf.addr
 	}
+	diag_snapshot()
+	gpu_mark(cmd, .Snapshot)
 	if st.tex_buf.buf == 0 {
 		sz := TARGET_TEX_W * TARGET_TEX_H * 4
 		st.tex_buf = core.vk_buf_create(sz, {.TRANSFER_DST, .STORAGE_BUFFER}, {.DEVICE_LOCAL})
@@ -601,6 +633,8 @@ snapshot_target_tex :: proc(cmd: vk.CommandBuffer, src_fbp: Target_Id) -> vk.Dev
 // gs.frame_hook, or host.native_frame when the GS does not present (setup).
 frame_hook :: proc(cmd: vk.CommandBuffer, scan: vk.Buffer, w, h: int, fbp_blocks: u32) -> bool {
 	if !g.ready {init(max(1, w / FRAME_W))}
+	t_hook := gpu_begin(cmd)
+	defer gpu_hook_done(t_hook)
 	stats.frames += 1
 	retire_due()
 	spm_stat_frame()
@@ -608,8 +642,11 @@ frame_hook :: proc(cmd: vk.CommandBuffer, scan: vk.Buffer, w, h: int, fbp_blocks
 		clear_dynamic_array(&g.verts)
 		clear_dynamic_array(&g.draws)
 	}
+	gpu_mark(cmd, .Upload)
 	stage_flush(cmd) // staged texture and mesh bytes, before the draws that read them
+	gpu_mark(cmd, .Other)
 	if len(g.draws) > 0 {record(cmd)}
+	gpu_mark(cmd, .Final)
 	shown_id, known := known_target(fbp_blocks)
 	t := &g.targets[shown_id]
 	g.shown = known && t.color != 0 && !t.fresh && g.native_fbp[shown_id]
@@ -647,21 +684,45 @@ record :: proc(cmd: vk.CommandBuffer) {
 	g.ring_i = (g.ring_i + 1) % RING
 	verts_bytes := len(g.verts) * size_of(Vert)
 	ubo_base := (verts_bytes + 15) & ~int(15)
-	mesh_count := 0
+	// The 3D draws: their records (Mesh_UBO) at ubo_base, then a table of each
+	// triangle slot's record (its byte offset from ubo_base) at tab_base. Draw
+	// d's vertices are vstart ..< vstart + count of one vertex range, each draw
+	// starting on a fresh triangle slot, so a run of adjacent draws can be one
+	// vkCmdDraw (mesh3d.vert finds its record from gl_VertexIndex / 3).
+	mesh_count, slots := 0, 0
 	for &d in g.draws {
-		if d.kind == .Mesh3D {mesh_count += 1}
+		if d.kind == .Mesh3D {
+			mesh_count += 1
+			slots += (d.count + 2) / 3
+		}
 	}
-	need := ubo_base + mesh_count * size_of(Mesh_UBO)
+	tab_base := ubo_base + mesh_count * size_of(Mesh_UBO)
+	need := tab_base + slots * size_of(u32)
 	if vb.size < need {
 		if vb.buf != 0 {retire(vb^)}
 		vb^ = gpu_buf(max(need * 2, 1 << 16), hot = true)
 	}
 	if verts_bytes > 0 {copy(vb.ptr[:verts_bytes], ([^]u8)(raw_data(g.verts))[:verts_bytes])}
 	ubo_off := ubo_base
+	tab := ([^]u32)(&vb.ptr[tab_base])
+	vstart := 0
 	for &d in g.draws {
 		if d.kind == .Mesh3D {
 			d.first = ubo_off
-			copy(vb.ptr[ubo_off:ubo_off + size_of(Mesh_UBO)], ([^]u8)(&d.ubo)[:size_of(Mesh_UBO)])
+			d.vstart = vstart
+			u := &d.ubo
+			u.tex = d.tex // a target snapshot's address is set at record time (set_draw_tex)
+			u.tsize = d.tsize
+			u.flags = draw_flags(&d.mat)
+			u.wrap = d.mat.wrap
+			u.region = d.mat.region
+			u.atest = d.mat.atest
+			u.first = u32(vstart)
+			copy(vb.ptr[ubo_off:ubo_off + size_of(Mesh_UBO)], ([^]u8)(u)[:size_of(Mesh_UBO)])
+			n := (d.count + 2) / 3
+			off := u32(ubo_off - ubo_base)
+			for k in 0 ..< n {tab[vstart / 3 + k] = off}
+			vstart += n * 3
 			ubo_off += size_of(Mesh_UBO)
 		}
 	}
@@ -674,6 +735,7 @@ record :: proc(cmd: vk.CommandBuffer) {
 			i += 1
 			st := target(d.copy_src_fbp)
 			dt := target(d.fbp)
+			gpu_mark(cmd, .Copy)
 			ensure_target_init(cmd, st)
 			ensure_target_init(cmd, dt)
 			sx0 := clamp(d.copy_src[0], 0, FRAME_W) * i32(g.scale)
@@ -706,8 +768,7 @@ record :: proc(cmd: vk.CommandBuffer) {
 			continue
 		}
 		if (g.draws[i].kind == .Tri || g.draws[i].kind == .Mesh3D) && g.draws[i].mat.tme && g.draws[i].mat.use_target {
-			g.draws[i].tex = snapshot_target_tex(cmd, g.draws[i].mat.src_fbp)
-			g.draws[i].tsize = {TARGET_TEX_W, TARGET_TEX_H}
+			set_draw_tex(vb, &g.draws[i], snapshot_target_tex(cmd, g.draws[i].mat.src_fbp))
 		}
 		fbp := g.draws[i].fbp
 		t := target(fbp)
@@ -739,18 +800,22 @@ record :: proc(cmd: vk.CommandBuffer) {
 			pColorAttachments    = &ca,
 			pDepthAttachment     = &da,
 		}
+		gpu_mark(cmd, gpu_pass_kind(i, fbp))
 		vk.CmdBeginRendering(cmd, &ri)
 		vp := vk.Viewport{0, 0, f32(ext.width), f32(ext.height), 0, 1}
 		vk.CmdSetViewport(cmd, 0, 1, &vp)
 		bound: vk.Pipeline
 		first_in_pass := true
+		prev3d: ^Draw // the last draw recorded, when a 3D one (diag: draws merging would leave)
+		prev_sc: vk.Rect2D
+		bound_sc := vk.Rect2D{extent = {max(u32), max(u32)}} // none set in this pass yet
+		pushed3d := false // the push constants are the 3D draws' (the same for all of them)
 		for i < len(g.draws) && g.draws[i].fbp == fbp && g.draws[i].kind != .Copy {
 			if !first_in_pass && (g.draws[i].kind == .Tri || g.draws[i].kind == .Mesh3D) && g.draws[i].mat.tme && g.draws[i].mat.use_target {
 				// A snapshot of another target that is still current needs no pass break.
 				sst := &g.targets[g.draws[i].mat.src_fbp]
 				if g.draws[i].mat.src_fbp == fbp || !sst.tex_ready || sst.snap_gen != sst.gen {break}
-				g.draws[i].tex = sst.tex_buf.addr
-				g.draws[i].tsize = {TARGET_TEX_W, TARGET_TEX_H}
+				set_draw_tex(vb, &g.draws[i], sst.tex_buf.addr)
 			}
 			first_in_pass = false
 			d := &g.draws[i]
@@ -783,21 +848,18 @@ record :: proc(cmd: vk.CommandBuffer) {
 					rect := vk.ClearRect{rect = {extent = ext}, layerCount = 1}
 					vk.CmdClearAttachments(cmd, ncl, &cl[0], 1, &rect)
 				}
+				prev3d = nil
 				continue
 			}
-			sc := vk.Rect2D{extent = ext}
-			if d.mat.scissor[2] > 0 && d.mat.scissor[3] > 0 {
-				sx0 := clamp(d.mat.scissor[0], 0, FRAME_W)
-				sy0 := clamp(d.mat.scissor[1], 0, FRAME_H)
-				sx1 := clamp(d.mat.scissor[0] + d.mat.scissor[2], sx0, FRAME_W)
-				sy1 := clamp(d.mat.scissor[1] + d.mat.scissor[3], sy0, FRAME_H)
-				sc = vk.Rect2D {
-					offset = {sx0 * i32(g.scale), sy0 * i32(g.scale)},
-					extent = {u32((sx1 - sx0) * i32(g.scale)), u32((sy1 - sy0) * i32(g.scale))},
-				}
+			sc := draw_scissor(d, ext)
+			diag_recorded(d.kind, d.kind != .Mesh3D || prev3d == nil || !mesh_mergeable(prev3d, d) || sc != prev_sc)
+			prev3d = d.kind == .Mesh3D ? d : nil
+			prev_sc = sc
+			if sc != bound_sc {
+				vk.CmdSetScissor(cmd, 0, 1, &sc)
+				bound_sc = sc
 			}
-			vk.CmdSetScissor(cmd, 0, 1, &sc)
-			p := d.kind == .Mesh3D ? pipeline3d(d.mat, d.is_line, d.cull) : pipeline(d.mat)
+			p := d.kind == .Mesh3D ? pipeline3d(d.mat, d.is_line, d.cull, d.z_fixed) : pipeline(d.mat)
 			if p != bound {
 				vk.CmdBindPipeline(cmd, .GRAPHICS, p)
 				bound = p
@@ -807,34 +869,117 @@ record :: proc(cmd: vk.CommandBuffer) {
 				bc := [4]f32{f, f, f, f}
 				vk.CmdSetBlendConstants(cmd, &bc)
 			}
-			flags: u32
-			if d.mat.tme {
-				flags |= 1
-				if d.mat.fst {flags |= 2}
-				if d.mat.tex.bilinear {flags |= 4}
-				if d.mat.tex.tcc != 0 {flags |= 8}
-				flags |= d.mat.tex.tfx << 4
-				// A render target stores alpha as a/128 on the UNORM scale.
-				if d.mat.use_target {flags |= 64}
+			if d.kind == .Mesh3D {
+				// The run of draws after d that merge with it (mesh_mergeable, the
+				// same scissor), each checked as the pass loop above checks a draw
+				// that samples a target, one vkCmdDraw for all.
+				last := d
+				for i < len(g.draws) {
+					nd := &g.draws[i]
+					if !mesh_mergeable(last, nd) || draw_scissor(nd, ext) != sc {break}
+					if nd.mat.tme && nd.mat.use_target {
+						sst := &g.targets[nd.mat.src_fbp]
+						if nd.mat.src_fbp == fbp || !sst.tex_ready || sst.snap_gen != sst.gen {break}
+						set_draw_tex(vb, nd, sst.tex_buf.addr)
+					}
+					diag_recorded(.Mesh3D, false)
+					last = nd
+					i += 1
+				}
+				prev3d = last
+				if !pushed3d {
+					pc := Push {
+						verts  = vb.addr + vk.DeviceAddress(ubo_base),
+						tex    = vb.addr + vk.DeviceAddress(tab_base),
+						target = {FRAME_W, FRAME_H},
+						scale  = f32(g.scale),
+					}
+					vk.CmdPushConstants(cmd, g.layout, {.VERTEX, .FRAGMENT}, 0, size_of(Push), &pc)
+					pushed3d = true
+				}
+				vk.CmdDraw(cmd, u32(last.vstart + last.count - d.vstart), 1, u32(d.vstart), 0)
+				diag_cmd3d()
+				continue
 			}
-			vaddr := d.kind == .Mesh3D ? (vb.addr + vk.DeviceAddress(d.first)) : (vb.addr + vk.DeviceAddress(d.first * size_of(Vert)))
 			pc := Push {
-				verts  = vaddr,
+				verts  = vb.addr + vk.DeviceAddress(d.first * size_of(Vert)),
 				tex    = d.tex,
 				target = {FRAME_W, FRAME_H},
 				tsize  = d.tsize,
-				flags  = flags,
+				flags  = draw_flags(&d.mat),
 				wrap   = d.mat.wrap,
 				region = d.mat.region,
 				atest  = d.mat.atest,
 				scale  = f32(g.scale),
 			}
 			vk.CmdPushConstants(cmd, g.layout, {.VERTEX, .FRAGMENT}, 0, size_of(Push), &pc)
+			pushed3d = false
 			vk.CmdDraw(cmd, u32(d.count), 1, 0, 0)
 		}
 		vk.CmdEndRendering(cmd)
 	}
 	core.vk_barrier(cmd)
+}
+
+// The shader's TME 1, FST 2, bilinear 4, TCC 8, TFX << 4, render target 64.
+@(private)
+draw_flags :: proc(m: ^Material) -> (flags: u32) {
+	if m.tme {
+		flags |= 1
+		if m.fst {flags |= 2}
+		if m.tex.bilinear {flags |= 4}
+		if m.tex.tcc != 0 {flags |= 8}
+		flags |= m.tex.tfx << 4
+		// A render target stores alpha as a/128 on the UNORM scale.
+		if m.use_target {flags |= 64}
+	}
+	return
+}
+
+// Draw d samples a render target's snapshot at addr; a 3D draw's record in vb
+// (written before the pass loop) takes the address too.
+@(private)
+set_draw_tex :: proc(vb: ^core.Vk_Buf, d: ^Draw, addr: vk.DeviceAddress) {
+	d.tex = addr
+	d.tsize = {TARGET_TEX_W, TARGET_TEX_H}
+	if d.kind == .Mesh3D {
+		d.ubo.tex, d.ubo.tsize = d.tex, d.tsize
+		copy(vb.ptr[d.first + int(offset_of(Mesh_UBO, tex)):][:size_of(vk.DeviceAddress) + size_of([2]i32)], ([^]u8)(&d.ubo.tex)[:size_of(vk.DeviceAddress) + size_of([2]i32)])
+	}
+}
+
+// The scissor rectangle of draw d in target pixels (the full frame when unset).
+@(private)
+draw_scissor :: proc(d: ^Draw, ext: vk.Extent2D) -> vk.Rect2D {
+	sc := vk.Rect2D{extent = ext}
+	if d.mat.scissor[2] > 0 && d.mat.scissor[3] > 0 {
+		sx0 := clamp(d.mat.scissor[0], 0, FRAME_W)
+		sy0 := clamp(d.mat.scissor[1], 0, FRAME_H)
+		sx1 := clamp(d.mat.scissor[0] + d.mat.scissor[2], sx0, FRAME_W)
+		sy1 := clamp(d.mat.scissor[1] + d.mat.scissor[3], sy0, FRAME_H)
+		sc = vk.Rect2D {
+			offset = {sx0 * i32(g.scale), sy0 * i32(g.scale)},
+			extent = {u32((sx1 - sx0) * i32(g.scale)), u32((sy1 - sy0) * i32(g.scale))},
+		}
+	}
+	return sc
+}
+
+// Whether 3D draw b, recorded right after 3D draw a in the same pass with the
+// same scissor, can join a's vkCmdDraw: the same pipeline (pipeline3d's key),
+// the same blend constant where the blend reads one, and a's vertices whole
+// triangles (a merged draw's primitives are its draws' in turn). Texture,
+// flags, wrap, region and alpha test are per-draw data (Mesh_UBO).
+@(private)
+mesh_mergeable :: proc(a, b: ^Draw) -> bool {
+	if a.kind != .Mesh3D || b.kind != .Mesh3D || a.fbp != b.fbp {return false}
+	if a.is_line || b.is_line || a.count % 3 != 0 {return false}
+	ma, mb := &a.mat, &b.mat
+	if ma.blend != mb.blend || ma.ztest != mb.ztest || ma.zwrite != mb.zwrite {return false}
+	if ma.rgb_only != mb.rgb_only || ma.alpha_only != mb.alpha_only {return false}
+	if a.z_fixed != b.z_fixed || a.cull != b.cull {return false}
+	if (ma.blend == .Lerp_Fix || ma.blend == .Add_Fix || ma.blend == .Mul_Fix) && ma.fix != mb.fix {return false}
+	return true
 }
 
 // PS_SHOT vblanks: native_<vblank>.ppm beside the GS path's shot, when the

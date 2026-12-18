@@ -20,6 +20,13 @@ layout(buffer_reference, scalar) readonly buffer MeshUBO {
 	mat4        mat1;      // offset 128: node model matrix for REFMAP
 	uint64_t    mip[8];    // offset 192: mesh3d.frag's mip levels and LOD
 	mat4        clip;      // offset 256: VU1's clip matrix * mat1 (zero: no clip test)
+	uint64_t    tex;       // offset 320: mesh3d.frag's texture, size, flags, wrap, region, alpha test
+	ivec2       tsize;
+	uint        flags;
+	uint        wrap;
+	ivec4       region;
+	uint        atest;
+	uint        first;     // offset 364: the draw's first vertex in its vkCmdDraw (368B total)
 };
 
 // VU1's CLIP: a corner is out when |x|, |y| or |z| exceeds |w| in clip space.
@@ -34,6 +41,7 @@ layout(location = 2) out float zdep;
 layout(location = 3) flat out uint zclamp;
 layout(location = 4) noperspective out vec3 bary; // the corner's screen-linear weight (mesh3d.frag's cut_colour)
 layout(location = 5) flat out uint tri_id;
+layout(location = 6) flat out uint rec_off;
 
 // The GS draws a line as a quad one pixel wide across its minor axis: triangles a, b, b2
 // and a, b2, a2, where a2 and b2 are a and b one pixel down (x-major) or right (y-major).
@@ -41,15 +49,20 @@ layout(location = 5) flat out uint tri_id;
 const uint LINE_END[6] = uint[6](0u, 1u, 1u, 0u, 1u, 0u);
 const float LINE_OFF[6] = float[6](0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
 
+// One vkCmdDraw draws a run of adjacent draws (core.odin's record): pc.verts is
+// the frame's per-draw records (MeshUBO), pc.tex a table of each triangle's
+// record (a byte offset), and vx the vertex's index within its own draw.
 void main() {
-	MeshUBO u = MeshUBO(uint64_t(pc.verts));
+	rec_off = pc.tex.t[uint(gl_VertexIndex) / 3u];
+	MeshUBO u = MeshUBO(uint64_t(pc.verts) + uint64_t(rec_off));
+	uint vx = uint(gl_VertexIndex) - u.first;
 	bool line_quad = u.uv_scroll.w > 2.5 && u.uv_scroll.w < 3.5;
 	bool is_refmap = u.uv_scroll.w > 3.5;
-	uint corner = uint(gl_VertexIndex) % 6u;
+	uint corner = vx % 6u;
 	uint vi;
 	vec2 line_off = vec2(0.0);
 	if (line_quad) {
-		uint seg = uint(gl_VertexIndex) / 6u;
+		uint seg = vx / 6u;
 		uint ia = u.indices.i[seg * 2u], ib = u.indices.i[seg * 2u + 1u];
 		vec4 pa = u.mvp * u.verts.v[ia].pos, pb = u.mvp * u.verts.v[ib].pos;
 		vi = LINE_END[corner] == 0u ? ia : ib;
@@ -58,14 +71,14 @@ void main() {
 			line_off = abs(d.x) >= abs(d.y) ? vec2(0.0, LINE_OFF[corner]) : vec2(LINE_OFF[corner], 0.0);
 		}
 	} else {
-		vi = (uint64_t(u.indices) != 0ul) ? u.indices.i[gl_VertexIndex] : gl_VertexIndex;
+		vi = (uint64_t(u.indices) != 0ul) ? u.indices.i[vx] : vx;
 	}
 	MeshVert mv = u.verts.v[vi];
 	vec4 scr = u.mvp * mv.pos;
 	zdep = 0.0;
 	zclamp = 0u;
-	bary = vec3(equal(uvec3(uint(gl_VertexIndex) % 3u), uvec3(0u, 1u, 2u)));
-	tri_id = uint(gl_VertexIndex) / 3u;
+	bary = vec3(equal(uvec3(vx % 3u), uvec3(0u, 1u, 2u)));
+	tri_id = vx / 3u;
 
 	if (u.uv_scroll.w > 0.5 && u.uv_scroll.w < 1.5) {
 		// SCREEN: no perspective divide
@@ -90,10 +103,10 @@ void main() {
 		// clip-space edges.
 		bool clips = u.uv_scroll.w < 0.5 && u.pad.w > 0.5;
 		if (line_quad) {
-			uint seg = uint(gl_VertexIndex) / 6u;
+			uint seg = vx / 6u;
 			dropped = clip_out(u, u.indices.i[seg * 2u]) || clip_out(u, u.indices.i[seg * 2u + 1u]);
 		} else if (uint64_t(u.indices) != 0ul) {
-			uint tri = uint(gl_VertexIndex) / 3u * 3u;
+			uint tri = vx / 3u * 3u;
 			for (uint k = 0u; k < 3u; k++) {
 				uint tk = u.indices.i[tri + k];
 				if (clips) cut = cut || clip_out(u, tk); else dropped = dropped || clip_out(u, tk);

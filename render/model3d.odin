@@ -42,6 +42,7 @@ Ctx2_Item :: struct {
 	count:   int,
 	cull:    u8,
 	screen:  bool,
+	z_fixed: bool,
 }
 
 @(private)
@@ -230,7 +231,7 @@ hook_pr_merge_render :: proc() {
 			return a.seq < b.seq
 		})
 		for item in m3d.ctx2_queue {
-			draw_mesh3d(item.fbp, item.mat, item.ubo, item.count, false, item.cull)
+			draw_mesh3d(item.fbp, item.mat, item.ubo, item.count, false, item.cull, item.z_fixed)
 		}
 		clear_dynamic_array(&m3d.ctx2_queue)
 	}
@@ -338,6 +339,7 @@ submit_node_packet :: proc(node_addr, pkt_addr: u32, is_ctx2, is_screen: bool, z
 			count = ch.idx_count / 2 * 6
 			cull = 0
 		}
+		z_fixed := z_in_range(&ubo, ch.box)
 		if is_ctx2 {
 			m3d.ctx2_seq += 1
 			append(&m3d.ctx2_queue, Ctx2_Item {
@@ -350,11 +352,60 @@ submit_node_packet :: proc(node_addr, pkt_addr: u32, is_ctx2, is_screen: bool, z
 				count   = count,
 				cull    = cull,
 				screen  = is_screen,
+				z_fixed = z_fixed,
 			})
 		} else {
-			draw_mesh3d(fbp, mat, ubo, count, false, cull)
+			draw_mesh3d(fbp, mat, ubo, count, false, cull, z_fixed)
 		}
 	}
+}
+
+// Whether mesh3d.vert sets zclamp 1 on none of the triangles of a draw whose
+// vertices' positions all lie in box b, so that every pixel's depth is the
+// fixed-function one and the draw can take the pipeline without the depth
+// export. The shader sets it on a triangle with a corner where w <= 0 or the
+// depth d = (z/w + z_off) * z_inv_max is outside [0, 1]. With w > 0, d >= mu
+// is z_inv_max * (z + z_off * w) - mu * w >= 0 and d <= 1 - mu is
+// (1 - mu) * w - z_inv_max * (z + z_off * w) >= 0: like w, both are linear in
+// the position, and a linear function's least value on a box is the sum over
+// the axes of its terms' least values at the box's two faces. mu covers the
+// shader's float rounding with room to spare: each sum within a few ulps
+// (6e-8) of its terms' magnitudes (ez, ew take 1e-5 of them), its division
+// within 2.5 ulps, w no less than wmin - ew and |z/w| at most q (az / wmin, or
+// what d in [0, 1] allows), so mu is a small fraction of the draw's own depths
+// (this game's are often near 0 in its 32-bit Z range). Any doubt (no box, a
+// NaN, w near 0, a depth near 0 or 1) answers false: the draw keeps the export.
+@(private)
+z_in_range :: proc(ubo: ^Mesh_UBO, b: Pos_Box) -> bool {
+	if !b.ok {return false}
+	m := &ubo.mvp // column-major: z = sum m[j*4 + 2] * pos[j], w = sum m[j*4 + 3] * pos[j]
+	z_off, z_inv := f64(ubo.params.x), f64(ubo.uv_scroll.z)
+	if !(abs(z_inv) > 1e-30 && abs(z_inv) < 1e30 && abs(z_off) < 1e30) {return false}
+	lo, hi: [4]f64
+	az, aw, wmin: f64 // the sums of the magnitudes of z's and w's terms, and w's least value
+	for j in 0 ..< 4 {
+		lo[j], hi[j] = f64(b.lo[j]), f64(b.hi[j])
+		mag := max(abs(lo[j]), abs(hi[j]))
+		mz, mw := f64(m[j * 4 + 2]), f64(m[j * 4 + 3])
+		az += abs(mz) * mag
+		aw += abs(mw) * mag
+		wmin += min(mw * lo[j], mw * hi[j])
+	}
+	if !(az < 1e30 && aw < 1e30) {return false} // and no NaN
+	ez, ew := 1e-5 * az + 1e-30, 1e-5 * aw + 1e-30 // + flushed denormals
+	if !(wmin > 2 * ew) {return false}
+	q := min(az / wmin, 1 / abs(z_inv) + abs(z_off)) // |z/w| at most: |z| <= az, w >= wmin; or where d is in [0, 1]
+	mu := abs(z_inv) * ((ez + q * ew) / (wmin - ew) + 1e-5 * (q + abs(z_off)))
+	if !(mu < 0.25) {return false}
+	near, far: f64 // the least values of the two linear functions above
+	for j in 0 ..< 4 {
+		mz, mw := f64(m[j * 4 + 2]), f64(m[j * 4 + 3])
+		a := z_inv * (mz + z_off * mw)
+		c0, c1 := a - mu * mw, (1 - mu) * mw - a
+		near += min(c0 * lo[j], c0 * hi[j])
+		far += min(c1 * lo[j], c1 * hi[j])
+	}
+	return near >= 0 && far >= 0 // false on a NaN
 }
 
 // The sort key the game gave a transmit packet: PrRenderStuff::AppendTransmitDmaTag

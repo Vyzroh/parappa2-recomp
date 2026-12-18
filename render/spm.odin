@@ -24,6 +24,29 @@ Node_Chunk :: struct {
 	tex1:       u64, // TEX1 as the chunk sets it (mipmapping when MXL > 0)
 	miptbp:     [2]u64, // MIPTBP1 / MIPTBP2: the bases and widths of levels 1..3 and 4..6
 	dbg_hash:   u64,
+	box:        Pos_Box, // what vbuf's positions span (model3d.odin's z_in_range)
+}
+
+// The box a chunk's vertex positions (x, y, z and w) lie in; ok is false when
+// there are none or one is not finite, and then nothing is concluded from it.
+Pos_Box :: struct {
+	lo, hi: [4]f32,
+	ok:     bool,
+}
+
+@(private)
+pos_box :: proc(verts: []Mesh_Vert) -> (b: Pos_Box) {
+	if len(verts) == 0 {return}
+	b.lo, b.hi, b.ok = verts[0].pos, verts[0].pos, true
+	for v in verts {
+		for j in 0 ..< 4 {
+			x := v.pos[j]
+			if x - x != 0 {b.ok = false} // NaN or infinite
+			b.lo[j] = min(b.lo[j], x)
+			b.hi[j] = max(b.hi[j], x)
+		}
+	}
+	return
 }
 
 @(private)
@@ -354,6 +377,7 @@ spm_extract_packet :: proc(pkt_addr: u32, reload := false) -> (m: ^Node_Mesh, ok
 					tex1       = tex1,
 					miptbp     = miptbp,
 					dbg_hash   = dbg_fnv(ch[v_start:v_start + n_verts * stride]),
+					box        = pos_box(verts),
 				})
 			}
 		}
@@ -376,7 +400,10 @@ spm_refresh_verts :: proc(pkt_addr: u32) {
 	for &ch in nm.chunks {
 		if ch.vert_count <= 0 || ch.v_guest == 0 {continue}
 		raw := guest_read(ch.v_guest, ch.vert_count * ch.v_stride, "spm_dyn_verts")
-		if len(raw) < ch.vert_count * ch.v_stride {continue}
+		if len(raw) < ch.vert_count * ch.v_stride {
+			ch.box.ok = false // vbuf may hold an earlier frame's slice: assume nothing of it
+			continue
+		}
 		verts := make([]Mesh_Vert, ch.vert_count, context.temp_allocator)
 		for vi in 0 ..< ch.vert_count {
 			vo := vi * ch.v_stride
@@ -405,6 +432,7 @@ spm_refresh_verts :: proc(pkt_addr: u32) {
 		addr, dst := frame_arena_alloc(vbytes)
 		copy(dst, ([^]u8)(raw_data(verts))[:vbytes])
 		ch.vbuf = {addr = addr, ptr = raw_data(dst), size = vbytes}
+		ch.box = pos_box(verts)
 	}
 }
 

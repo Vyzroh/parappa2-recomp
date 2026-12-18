@@ -126,6 +126,7 @@ start :: proc() -> bool {
 		if !host.native_on() {gs.frame_hook = frame_hook}
 	}
 	fmt.eprintfln("render: %v, native scenes %v%s", r.mode, r.native, host.native_on() ? ", presented without the GS" : "")
+	diag_start()
 	return true
 }
 
@@ -264,6 +265,7 @@ shot_due_now :: proc() -> bool {
 vblank :: proc() {
 	if r.mode == .Gs {return}
 	shots_vblank(host.vblank_count())
+	diag_vblank()
 }
 
 // Boot.quit: flush any shot due on the final vblank and print the summary.
@@ -326,9 +328,11 @@ report :: proc() {
 	b := strings.builder_make(context.temp_allocator)
 	for k, v in r.reads {fmt.sbprintf(&b, " %s %d", k, v)}
 	fmt.eprintfln("render: %d draws, %d missing, %d textures; guest reads by kind:%s", stats.draws, stats.missing, len(tex_cache), strings.to_string(b))
+	if stats.mesh3d > 0 {fmt.eprintfln("render: 3D draws without depth export %d%% (%d of %d)", stats.mesh3d_z_fixed * 100 / stats.mesh3d, stats.mesh3d_z_fixed, stats.mesh3d)}
 	if gpu_mem.local {fmt.eprintfln("render: device-local buffers peaked at %d MB of %d MB, %d went to system memory", gpu_mem.peak >> 20, gpu_mem.budget >> 20, gpu_mem.spilled)}
 	stage_report()
 	sink_report()
+	diag_report()
 }
 
 // ------------------------------------------------------------ core hooks

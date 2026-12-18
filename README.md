@@ -96,6 +96,7 @@ Override defaults in `settings.tsv` or via environment variables:
 | `PS_FPS` | `0` | Set `1` to start with the frame-rate readout on (`F3` toggles it) |
 | `PS_VK_HOSTMEM` | `0` | Set `1` to keep the renderer's buffers in system memory instead of GPU memory the CPU can write; `hot` tests the small-heap mode (diagnostic) |
 | `PS_VK_STAGING` | `1` | Set `0` to stop copying textures and meshes into GPU-only memory (diagnostic) |
+| `PS_GPU_TIMING` | `1` | Set `0` to turn off the per-pass GPU timestamps logged to `runner.log` (diagnostic) |
 
 Memory card saves are stored locally in `.local/cards/`.
 
