@@ -334,7 +334,7 @@ emit_alpha_modulation :: proc() {
 	slot := title_state.alpha_ring
 	title_state.alpha_ring = (title_state.alpha_ring + 1) % RING
 	if title_state.alpha_bufs[slot].buf == 0 {
-		title_state.alpha_bufs[slot] = gpu_buf(ALPHA_W * ALPHA_H * 4)
+		title_state.alpha_bufs[slot] = gpu_buf(ALPHA_W * ALPHA_H * 4, hot = true)
 	}
 	abuf := title_state.alpha_bufs[slot]
 	px := ([^]u32)(abuf.ptr)[:ALPHA_W * ALPHA_H]

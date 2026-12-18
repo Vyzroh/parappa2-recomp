@@ -94,7 +94,7 @@ Override defaults in `settings.tsv` or via environment variables:
 | `PS_AUDIO_LATENCY` | `40` | Sound queued ahead of the speakers, in ms (`20`–`250`). Lower is snappier; raise it if you hear crackles |
 | `PS_AUDIO_OFFSET` | `0` | Extra tap-timing calibration in ms (`-100`–`200`): raise it if you have to tap early (e.g. Bluetooth audio), lower it if late |
 | `PS_FPS` | `0` | Set `1` to start with the frame-rate readout on (`F3` toggles it) |
-| `PS_VK_HOSTMEM` | `0` | Set `1` to keep the renderer's buffers in system memory instead of GPU memory the CPU can write (diagnostic) |
+| `PS_VK_HOSTMEM` | `0` | Set `1` to keep the renderer's buffers in system memory instead of GPU memory the CPU can write; `hot` tests the small-heap mode (diagnostic) |
 
 Memory card saves are stored locally in `.local/cards/`.
 

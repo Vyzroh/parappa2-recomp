@@ -80,20 +80,30 @@ pool_put :: proc(b: core.Vk_Buf) {
 // GPUs read uncached: on an integrated Radeon a frame took 200 ms there. A
 // device-local type that the host can also map (AMD's integrated GPUs, and
 // any GPU with Resizable BAR / Smart Access Memory) is read through the
-// GPU's caches, so it is taken when its heap has room: at least
-// GPU_MEM_HEAP_MIN, and this package keeps under GPU_MEM_SHARE of it,
-// falling back to system memory past that. The host only writes these
+// GPU's caches, so it is taken when its heap has room: this package keeps
+// under GPU_MEM_SHARE of it, falling back to system memory past that. A heap
+// under GPU_MEM_HEAP_MIN (the 256 MB BAR window of an APU or a card without
+// Resizable BAR) only takes the hot buffers: the vertex buffer and the
+// per-frame arena, which are read again every frame. The host only writes these
 // buffers (reads from such memory are slow), Tex.host holds what the CPU
-// reads back. PS_VK_HOSTMEM=1 keeps everything in system memory.
+// reads back. PS_VK_HOSTMEM=1 keeps everything in system memory;
+// PS_VK_HOSTMEM=hot tests the small-heap path (as a 256 MB heap).
 @(private)
 GPU_MEM_HEAP_MIN :: 1 << 30
 @(private)
+GPU_MEM_HEAP_SMALL :: 64 << 20
+@(private)
 GPU_MEM_SHARE :: 0.5
+@(private)
+GPU_MEM_SHARE_SMALL :: 0.75
 
 @(private)
 gpu_mem: struct {
 	picked:  bool,
 	local:   bool, // a device-local host-visible type is in use
+	small:   bool, // its heap is under GPU_MEM_HEAP_MIN: hot buffers only
+	peak:    int,
+	spilled: int, // buffers that went to system memory past the budget
 	budget:  int,
 	used:    int,
 	sizes:   map[vk.DeviceMemory]int, // device-local allocations
@@ -104,37 +114,54 @@ HOST_MEM :: vk.MemoryPropertyFlags{.HOST_VISIBLE, .HOST_COHERENT}
 
 // The memory flags for a GPU-read buffer of `size` bytes.
 @(private)
-gpu_read_mem :: proc(size: int) -> vk.MemoryPropertyFlags {
+gpu_read_mem :: proc(size: int, hot: bool) -> vk.MemoryPropertyFlags {
 	if !gpu_mem.picked {
 		gpu_mem.picked = true
 		want := HOST_MEM + {.DEVICE_LOCAL}
 		props := core.vkc.mem_props
 		best: vk.DeviceSize
+		for i in 0 ..< props.memoryHeapCount {
+			h := props.memoryHeaps[i]
+			fmt.eprintf("render: memory heap %d: %d MB%s\n", i, h.size >> 20, .DEVICE_LOCAL in h.flags ? " device-local" : "")
+		}
+		for i in 0 ..< props.memoryTypeCount {
+			t := props.memoryTypes[i]
+			fmt.eprintf("render: memory type %d: heap %d %v\n", i, t.heapIndex, t.propertyFlags)
+		}
 		for i in 0 ..< props.memoryTypeCount {
 			t := props.memoryTypes[i]
 			if want <= t.propertyFlags {best = max(best, props.memoryHeaps[t.heapIndex].size)}
 		}
 		if core.env("VK_HOSTMEM") == "1" {
 			fmt.eprintln("render: buffers in system memory (PS_VK_HOSTMEM=1)")
-		} else if best >= GPU_MEM_HEAP_MIN {
+		} else if best >= GPU_MEM_HEAP_MIN && core.env("VK_HOSTMEM") != "hot" {
 			gpu_mem.local = true
 			gpu_mem.budget = int(f64(best) * GPU_MEM_SHARE)
 			fmt.eprintf("render: buffers in device-local host-visible memory (heap %d MB, using up to %d MB)\n", best >> 20, gpu_mem.budget >> 20)
+		} else if best >= GPU_MEM_HEAP_SMALL || (best > 0 && core.env("VK_HOSTMEM") == "hot") {
+			if best >= GPU_MEM_HEAP_MIN {best = GPU_MEM_HEAP_MIN / 4} // PS_VK_HOSTMEM=hot: test as a 256 MB heap
+			gpu_mem.local, gpu_mem.small = true, true
+			gpu_mem.budget = int(f64(best) * GPU_MEM_SHARE_SMALL)
+			fmt.eprintf("render: vertex and frame buffers in device-local host-visible memory (heap %d MB, using up to %d MB), textures in system memory\n", best >> 20, gpu_mem.budget >> 20)
 		} else {
 			fmt.eprintf("render: buffers in system memory (device-local host-visible heap %d MB)\n", best >> 20)
 		}
 	}
-	if gpu_mem.local && gpu_mem.used + size <= gpu_mem.budget {
-		gpu_mem.used += size
-		return HOST_MEM + {.DEVICE_LOCAL}
+	if gpu_mem.local && (hot || !gpu_mem.small) {
+		if gpu_mem.used + size <= gpu_mem.budget {
+			gpu_mem.used += size
+			gpu_mem.peak = max(gpu_mem.peak, gpu_mem.used)
+			return HOST_MEM + {.DEVICE_LOCAL}
+		}
+		gpu_mem.spilled += 1
 	}
 	return HOST_MEM
 }
 
 // A GPU-read storage buffer (gpu_read_mem's memory), mapped.
 @(private)
-gpu_buf :: proc(size: int) -> core.Vk_Buf {
-	flags := gpu_read_mem(size)
+gpu_buf :: proc(size: int, hot := false) -> core.Vk_Buf {
+	flags := gpu_read_mem(size, hot)
 	b := core.vk_buf_create(size, {.STORAGE_BUFFER}, flags)
 	if .DEVICE_LOCAL in flags {
 		if gpu_mem.sizes == nil {gpu_mem.sizes = make(map[vk.DeviceMemory]int, core.long_allocator())}

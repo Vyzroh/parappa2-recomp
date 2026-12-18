@@ -316,6 +316,7 @@ report :: proc() {
 	b := strings.builder_make(context.temp_allocator)
 	for k, v in r.reads {fmt.sbprintf(&b, " %s %d", k, v)}
 	fmt.eprintfln("render: %d draws, %d missing, %d textures; guest reads by kind:%s", stats.draws, stats.missing, len(tex_cache), strings.to_string(b))
+	if gpu_mem.local {fmt.eprintfln("render: device-local buffers peaked at %d MB of %d MB, %d went to system memory", gpu_mem.peak >> 20, gpu_mem.budget >> 20, gpu_mem.spilled)}
 	sink_report()
 }
 
