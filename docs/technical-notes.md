@@ -67,6 +67,17 @@ A survey of AMD's guidance and other PS2 ports pointed at three more costs: shad
 
 Screenshots and audio stay byte-identical.
 
+### v0.2.6: clipped triangles on AMD, direct present, adaptive audio
+
+- Triangles that VU1 would clip (Program 0x6d8) take their colour from the clipped polygon. `mesh3d.frag` used to clip each triangle against six planes on every pixel, with dynamically indexed arrays. On AMD that spilled registers to memory and cost 40+ ms a frame on menus and the map screen. `mesh3d.vert` now clips once per triangle, on the first vertex, and passes the fan corners and colours flat. The fragment shader only looks up the pixel in the fan.
+- On AMD the hardware clipper hands back wrong `noperspective` values for triangles with a vertex behind the camera. The fan lookup missed, the colour fell back to a bad vertex alpha, and large wedges showed up white or dark. When the lookup misses, the shader now retries with weights from perspective-correct clip-space barycentrics. NVIDIA output is unchanged.
+- With a window open and no readback due, the native renderer's target is blitted straight to the swapchain (`present.direct_blit`), skipping the copy into the scan buffer and the staging image. Screenshots, compare mode and headless runs keep the old path.
+- When the sound device runs dry 3 times in 10 s and no latency was set, latency rises by 20 ms, up to the maximum.
+- 99th percentile times in `runner.log` now reach 1000 ms instead of stopping at 100 ms.
+- `PS_VK_DEVICE` picks the GPU by index or name.
+
+Screenshots and audio stay byte-identical on NVIDIA.
+
 ## PS2 Hardware Fixes Required
 
 These fixes, used by the developer build's emulated path, live in `patches/ps-recomp-parappa2.patch` against `ps-recomp` commit `f2b19bfe247f2da5611dd342209f8622df1d9ab1`:

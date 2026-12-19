@@ -1,5 +1,5 @@
 diff --git a/core/audio.odin b/core/audio.odin
-index 125603e..7d7f3b4 100644
+index 125603e..0304ea2 100644
 --- a/core/audio.odin
 +++ b/core/audio.odin
 @@ -23,6 +23,7 @@ package core
@@ -67,7 +67,7 @@ index 125603e..7d7f3b4 100644
  	return state.value
  }
  
-@@ -150,10 +168,19 @@ audio: struct {
+@@ -150,10 +168,23 @@ audio: struct {
  	// oldest first.
  	stretch_pos:  f64,
  	stretch_prev: [3][2]i16,
@@ -80,24 +80,41 @@ index 125603e..7d7f3b4 100644
  	dump_bytes:   int,
 +	// The latency last asked of audio_apply, and whether the device was lost
 +	// (unplugged, or it failed) and is to be opened again (audio_service).
-+	latency_ms:   int,
-+	lost:         bool,
-+	retry_at:     time.Tick,
-+	retry_quiet:  bool,
++	latency_ms:          int,
++	latency_explicit:    bool,
++	lost:                bool,
++	retry_at:            time.Tick,
++	retry_quiet:         bool,
++	// Auto-latency-increase: keep the last 3 dry-run timestamps.
++	dry_times:   [3]time.Tick,
++	dry_idx:     int,
  }
  
  // Start audio at the console's mix rate. With `device` false (headless
-@@ -190,6 +217,20 @@ audio_init :: proc(rate: int, dump := "", device := true) -> bool {
- // more; the queue is kept at the rest.
- audio_apply :: proc(latency_ms: int) {
+@@ -187,9 +218,31 @@ audio_init :: proc(rate: int, dump := "", device := true) -> bool {
+ // Open the output device for about `latency_ms` from a sound being mixed to
+ // it reaching the speakers (plus whatever the OS mixer adds). The device
+ // buffer takes about a quarter of it, as a power of two of 256 frames or
+-// more; the queue is kept at the rest.
+-audio_apply :: proc(latency_ms: int) {
++// more; the queue is kept at the rest. `explicit`: whether the user set the
++// latency explicitly (vs. using the default); only default latency is
++// auto-increased when the queue runs dry.
++audio_apply :: proc(latency_ms: int, explicit: bool = false) {
  	assert(latency_ms >= AUDIO_LATENCY_MIN && latency_ms <= AUDIO_LATENCY_MAX)
 +	audio.latency_ms = latency_ms
++	audio.latency_explicit = explicit
 +	audio_open(false)
 +}
 +
 +// Whether an output device is open (the sound is being heard).
 +audio_device_open :: proc() -> bool {
 +	return audio.dev != 0
++}
++
++// The current latency in ms (may have been auto-adjusted).
++audio_latency_ms :: proc() -> int {
++	return audio.latency_ms
 +}
 +
 +// Open (or reopen) the device for audio.latency_ms. `quiet`: a retry after a
@@ -108,7 +125,7 @@ index 125603e..7d7f3b4 100644
  	total := audio.rate * latency_ms / 1000
  	samples := 256
  	for samples * 2 <= total / 4 && samples < 4096 {
-@@ -205,19 +246,88 @@ audio_apply :: proc(latency_ms: int) {
+@@ -205,19 +258,88 @@ audio_apply :: proc(latency_ms: int) {
  		channels = 2,
  		samples  = u16(samples),
  	}
@@ -200,7 +217,33 @@ index 125603e..7d7f3b4 100644
  }
  
  // A batch of mixed sound, at emulated speed `speed`.
-@@ -245,8 +355,16 @@ audio_push :: proc(frames: [][2]i16, speed: f64 = 1, pace: Audio_Pace = .Paced)
+@@ -240,13 +362,42 @@ audio_push :: proc(frames: [][2]i16, speed: f64 = 1, pace: Audio_Pace = .Paced)
+ 		if .Perf in trace.active {
+ 			tracef(.Perf, "audio ran dry")
+ 		}
++		// Track dry run for auto-latency adjustment.
++		now := time.tick_now()
++		// Store in ring buffer of 3.
++		audio.dry_times[audio.dry_idx] = now
++		audio.dry_idx = (audio.dry_idx + 1) % len(audio.dry_times)
++		// If we have 3 samples and the oldest is within 10 s, raise latency.
++		oldest_idx := audio.dry_idx // the next slot to write holds the oldest of the 3
++		if audio.dry_times[oldest_idx]._nsec != 0 && time.tick_diff(audio.dry_times[oldest_idx], now) <= 10*time.Second {
++			if !audio.latency_explicit && audio.latency_ms < AUDIO_LATENCY_MAX {
++				new_latency := min(audio.latency_ms + 20, AUDIO_LATENCY_MAX)
++				if new_latency > audio.latency_ms {
++					fmt.eprintfln("audio: ran dry 3 times in 10 s, raising latency %d -> %d ms", audio.latency_ms, new_latency)
++					audio.latency_ms = new_latency
++					// Reopen device with new latency.
++					audio_open(false)
++					// Clear ring so next step needs 3 new dry events.
++					audio.dry_times = [3]time.Tick{}
++					audio.dry_idx = 0
++				}
++			}
++		}
+ 		for n := audio.target; n > 0; n -= len(audio.silence) {
+ 			audio_queue(audio.silence[:min(n, len(audio.silence))])
  		}
  	}
  	step := audio_step(&audio.rate_ctl, queued, audio.target, len(frames), audio.rate, speed)
@@ -218,7 +261,7 @@ index 125603e..7d7f3b4 100644
  	}
  }
  
-@@ -335,20 +453,21 @@ audio_queue :: proc(frames: [][2]i16) {
+@@ -335,20 +486,21 @@ audio_queue :: proc(frames: [][2]i16) {
  	bytes := len(frames) * size_of([2]i16)
  	if sdl.QueueAudio(audio.dev, raw_data(frames), u32(bytes)) != 0 {
  		fmt.eprintln("audio disabled: SDL_QueueAudio:", sdl.GetError())
@@ -245,7 +288,7 @@ index 125603e..7d7f3b4 100644
  	// Frame k of the chunk, or of the previous one for k in -3 ..< 0.
  	at :: proc(frames: [][2]i16, k: int) -> [2]i16 {
  		return k < 0 ? audio.stretch_prev[3 + k] : frames[k]
-@@ -364,7 +483,7 @@ audio_resample :: proc(frames: [][2]i16, step: f64) -> [][2]i16 {
+@@ -364,7 +516,7 @@ audio_resample :: proc(frames: [][2]i16, step: f64) -> [][2]i16 {
  			audio.stretch_buf[n][c] = i16(clamp(y, -32768, 32767))
  		}
  		n += 1
@@ -734,19 +777,20 @@ index eccb99b..eccc363 100644
  
  // The longest value a row keeps, in bytes; a longer row is skipped.
 diff --git a/core/vulkan.odin b/core/vulkan.odin
-index a643e78..30e839f 100644
+index a643e78..3fb77ab 100644
 --- a/core/vulkan.odin
 +++ b/core/vulkan.odin
-@@ -7,6 +7,8 @@ package core
+@@ -7,6 +7,9 @@ package core
  import "core:dynlib"
  import "core:fmt"
  import "core:os"
 +import "core:path/filepath"
++import "core:strconv"
 +import "core:strings"
  import vk "vendor:vulkan"
  
  Vk_Buf :: struct {
-@@ -39,6 +41,21 @@ vkc: struct {
+@@ -39,6 +42,21 @@ vkc: struct {
  	// Fragment shader pixel interlock is on: needed, or wanted and the
  	// device has it with storage images of extended formats (on then too).
  	interlock:  bool,
@@ -768,16 +812,56 @@ index a643e78..30e839f 100644
  }
  
  // Report a failed call; false when it failed.
-@@ -125,11 +142,21 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -125,11 +143,60 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  	}
  	devs := make([]vk.PhysicalDevice, n, context.temp_allocator)
  	vk.EnumeratePhysicalDevices(vkc.instance, &n, raw_data(devs))
+-	for d in devs[:n] {
 +	no_interlock := env("NO_INTERLOCK") == "1"
++	// One line per device with its index and name, so a user can see what
++	// to pick with PS_VK_DEVICE.
++	for d, di in devs[:n] {
++		dp: vk.PhysicalDeviceProperties
++		vk.GetPhysicalDeviceProperties(d, &dp)
++		fmt.eprintfln("vulkan: device %d: %s", di, cstring(&dp.deviceName[0]))
++	}
++	// PS_VK_DEVICE: a number takes the device with that index in the
++	// enumeration order, text the first whose device name contains it
++	// (case-insensitive). Either way it still has to pass the checks below;
++	// a value that matches no usable device falls back to the default choice.
++	pick: string
++	pick_set := false
++	if v, ok := os.lookup_env(env_name("VK_DEVICE"), context.temp_allocator); ok {
++		pick, pick_set = strings.trim_space(v), true
++	}
++	picked: int = -1
++	if pick_set {
++		if idx, ok := strconv.parse_u64(pick); ok && idx < u64(n) {
++			picked = int(idx)
++		} else {
++			needle := strings.to_lower(pick, context.temp_allocator)
++			for d, i in devs[:n] {
++				dp: vk.PhysicalDeviceProperties
++				vk.GetPhysicalDeviceProperties(d, &dp)
++				if strings.contains(strings.to_lower(string(cstring(&dp.deviceName[0])), context.temp_allocator), needle) {
++					picked = i
++					break
++				}
++			}
++		}
++	}
 +	best_score := -1
- 	for d in devs[:n] {
++	for pass in 0 ..< 2 {
++	if pass == 1 {
++		if !pick_set || vkc.phys != nil {break}
++		fmt.eprintfln("vulkan: PS_VK_DEVICE=%s matched no usable device, using the default", pick)
++		pick_set = false
++	}
++	for d, i in devs[:n] {
  		// Vulkan 1.3's feature struct is only valid to ask a 1.3 device.
  		dp: vk.PhysicalDeviceProperties
  		vk.GetPhysicalDeviceProperties(d, &dp)
++		if pick_set && i != picked {continue}
  		if dp.apiVersion < vk.API_VERSION_1_3 {continue}
 +		score := 1
 +		#partial switch dp.deviceType {
@@ -790,7 +874,7 @@ index a643e78..30e839f 100644
  		lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
  			sType = .PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT,
  		}
-@@ -137,13 +164,24 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -137,13 +204,24 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  			sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
  			pNext = &lock,
  		}
@@ -816,7 +900,7 @@ index a643e78..30e839f 100644
  		qn: u32
  		vk.GetPhysicalDeviceQueueFamilyProperties(d, &qn, nil)
  		qs := make([]vk.QueueFamilyProperties, qn, context.temp_allocator)
-@@ -155,22 +193,72 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -155,22 +233,73 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  				vk.GetPhysicalDeviceSurfaceSupportKHR(d, u32(i), vkc.surface, &present)
  				if !present {continue}
  			}
@@ -825,6 +909,7 @@ index a643e78..30e839f 100644
  			break
  		}
 -		if vkc.phys != nil {break}
++	}
  	}
  	if vkc.phys == nil {
  		fmt.eprintfln(
@@ -894,7 +979,7 @@ index a643e78..30e839f 100644
  	vk.GetPhysicalDeviceMemoryProperties(vkc.phys, &vkc.mem_props)
  	ne: u32
  	vk.EnumerateDeviceExtensionProperties(vkc.phys, nil, &ne, nil)
-@@ -188,24 +276,57 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -188,24 +317,57 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		vk.GetPhysicalDeviceFeatures2(vkc.phys, &f2)
  		vkc.local_read = bool(read.dynamicRenderingLocalRead)
  	}
@@ -962,7 +1047,7 @@ index a643e78..30e839f 100644
  	}
  
  	lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
-@@ -227,6 +348,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -227,6 +389,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		sType               = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
  		pNext               = &v13,
  		bufferDeviceAddress = true,
@@ -970,7 +1055,7 @@ index a643e78..30e839f 100644
  	}
  	f2 := vk.PhysicalDeviceFeatures2 {
  		sType = .PHYSICAL_DEVICE_FEATURES_2,
-@@ -235,7 +357,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -235,7 +398,7 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  			independentBlend         = true,
  			fragmentStoresAndAtomics = true,
  			shaderInt64              = b32(vkc.wide),
@@ -979,7 +1064,7 @@ index a643e78..30e839f 100644
  		},
  	}
  	prio: f32 = 1
-@@ -245,8 +367,9 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -245,8 +408,9 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		queueCount       = 1,
  		pQueuePriorities = &prio,
  	}
@@ -990,7 +1075,7 @@ index a643e78..30e839f 100644
  	if vkc.interlock {exts[n_exts] = "VK_EXT_fragment_shader_interlock"; n_exts += 1}
  	if vkc.local_read {exts[n_exts] = vk.KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME; n_exts += 1}
  	if vkc.surface != 0 {exts[n_exts] = "VK_KHR_swapchain"; n_exts += 1}
-@@ -275,9 +398,56 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -275,9 +439,56 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  		vk_release()
  		return false
  	}
@@ -1047,7 +1132,7 @@ index a643e78..30e839f 100644
  // Undo vk_instance and vk_device, or as much of them as was made: the
  // command pool, device, surface and instance destroyed and the loader
  // unloaded, so a caller whose device would not do starts again clean (or
-@@ -285,9 +455,11 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
+@@ -285,9 +496,11 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
  vk_release :: proc() {
  	if vkc.device != nil {
  		vk.DeviceWaitIdle(vkc.device)
@@ -1059,7 +1144,7 @@ index a643e78..30e839f 100644
  	if vkc.instance != nil {
  		if vkc.surface != 0 {vk.DestroySurfaceKHR(vkc.instance, vkc.surface, nil)}
  		vk.DestroyInstance(vkc.instance, nil)
-@@ -407,7 +579,7 @@ vk_compute_pipeline :: proc(code: []u8, layout: vk.PipelineLayout) -> (p: vk.Pip
+@@ -407,7 +620,7 @@ vk_compute_pipeline :: proc(code: []u8, layout: vk.PipelineLayout) -> (p: vk.Pip
  		stage = {sType = .PIPELINE_SHADER_STAGE_CREATE_INFO, stage = {.COMPUTE}, module = m, pName = "main"},
  		layout = layout,
  	}
@@ -1068,7 +1153,7 @@ index a643e78..30e839f 100644
  	return
  }
  
-@@ -483,12 +655,35 @@ vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: [
+@@ -483,12 +696,35 @@ vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: [
  		pDynamicState       = &dyn,
  		layout              = layout,
  	}
@@ -19079,10 +19164,10 @@ index 5da621b..8d0e3f2 100644
  
  // Bumped by a software CLUT load that changes a word of the buffer.
 diff --git a/ps2/host/audio.odin b/ps2/host/audio.odin
-index a48a70e..5ce0a55 100644
+index a48a70e..37ce284 100644
 --- a/ps2/host/audio.odin
 +++ b/ps2/host/audio.odin
-@@ -5,16 +5,59 @@
+@@ -5,16 +5,65 @@
  // never exits cleanly.
  package ps2_host
  
@@ -19108,6 +19193,8 @@ index a48a70e..5ce0a55 100644
 +@(private)
 +audio_comp_ms: int
 +@(private)
++audio_offset: int // offset parsed once at startup
++@(private)
 +audio_live: bool // a device was asked for (not headless, not muted)
 +
  @(private)
@@ -19130,34 +19217,44 @@ index a48a70e..5ce0a55 100644
 +	// core.AUDIO_LATENCY_MS). Less is less lag between the game's moment and
 +	// hearing it (a rhythm game judges taps by the former), at the cost of
 +	// gaps when a frame runs long.
++	explicit := false
 +	latency := core.AUDIO_LATENCY_MS
 +	if v, ok := strconv.parse_int(strings.trim_space(core.env("AUDIO_LATENCY"))); ok {
 +		latency = clamp(v, core.AUDIO_LATENCY_MIN, core.AUDIO_LATENCY_MAX)
++		explicit = latency != core.AUDIO_LATENCY_MS
++	}
++	// Parse offset once at startup.
++	if v, ok := strconv.parse_int(strings.trim_space(core.env("AUDIO_OFFSET"))); ok {
++		audio_offset = clamp(v, -100, 200)
 +	}
 +	if !headless && !muted {
-+		core.audio_apply(latency)
-+		off := 0
-+		if v, ok := strconv.parse_int(strings.trim_space(core.env("AUDIO_OFFSET"))); ok {off = clamp(v, -100, 200)}
++		core.audio_apply(latency, explicit)
 +		audio_live = true
-+		audio_comp_ms = max(latency + off, 0)
++		audio_comp_ms = max(latency + audio_offset, 0)
 +		audio_heard_ms = core.audio_device_open() ? audio_comp_ms : 0
 +	}
  }
  
  // Mix exactly vblank v (from 1): the game polls voice positions, so how far
-@@ -24,6 +67,11 @@ audio_init :: proc(headless: bool) {
+@@ -24,6 +73,17 @@ audio_init :: proc(headless: bool) {
  // side instead. A netplay rerun mixes without pushing.
  @(private)
  audio_frame :: proc(v: int, push: bool, speed := 1.0) {
 +	// Headless or muted: nothing here runs.
 +	if audio_live {
 +		core.audio_service()
-+		audio_heard_ms = core.audio_device_open() ? audio_comp_ms : 0
++		// Recompute compensation from current latency (may be auto-adjusted).
++		if core.audio_device_open() {
++			audio_comp_ms = max(core.audio_latency_ms() + audio_offset, 0)
++			audio_heard_ms = audio_comp_ms
++		} else {
++			audio_heard_ms = 0
++		}
 +	}
  	n := iop.vblank_samples(u64(v))
  	buf := make([][2]i16, n, context.temp_allocator)
  	t := cpu.prof_start()
-@@ -32,11 +80,24 @@ audio_frame :: proc(v: int, push: bool, speed := 1.0) {
+@@ -32,11 +92,24 @@ audio_frame :: proc(v: int, push: bool, speed := 1.0) {
  	if push {core.audio_push(buf, speed)}
  }
  
@@ -19187,10 +19284,10 @@ index a48a70e..5ce0a55 100644
  }
 diff --git a/ps2/host/fpshud.odin b/ps2/host/fpshud.odin
 new file mode 100644
-index 0000000..d37bd14
+index 0000000..7aa5b3b
 --- /dev/null
 +++ b/ps2/host/fpshud.odin
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,174 @@
 +// Frame-pacing readout in the window title. PS_FPS=1 turns it on at start;
 +// F3 toggles it. Twice a second the title shows, over the last half second:
 +// the presented frame rate and speed against NTSC's 59.94 Hz, the frame
@@ -19239,9 +19336,15 @@ index 0000000..d37bd14
 +}
 +
 +@(private)
-+HUD_BINS :: 400
++HUD_FINE :: 400
 +@(private)
-+HUD_BIN_MS :: 0.5
++HUD_FINE_MS :: 0.5
++@(private)
++HUD_COARSE :: 160
++@(private)
++HUD_COARSE_MS :: 5.0
++@(private)
++HUD_BINS :: HUD_FINE + HUD_COARSE
 +
 +// Where the host's time went in the current vblank_frame, for a renderer's
 +// own profile (the port's render/gputime.odin reads it from Boot.vblank,
@@ -19294,7 +19397,13 @@ index 0000000..d37bd14
 +	hud.s_present += hud.s_present_ms
 +	if iv > 17.5 {hud.s_over += 1}
 +	hud.s_worst = max(hud.s_worst, iv)
-+	hud.s_hist[clamp(int(iv / HUD_BIN_MS), 0, HUD_BINS - 1)] += 1
++	bin: int
++	if iv < f64(HUD_FINE) * HUD_FINE_MS {
++		bin = int(iv / HUD_FINE_MS)
++	} else {
++		bin = HUD_FINE + int((iv - f64(HUD_FINE) * HUD_FINE_MS) / HUD_COARSE_MS)
++	}
++	hud.s_hist[clamp(bin, 0, HUD_BINS - 1)] += 1
 +	// The queue's dry count is cleared by STATS lines: count its rises.
 +	if d := core.audio.stats.dry; d >= hud.s_dry_last {hud.s_dry += d - hud.s_dry_last; hud.s_dry_last = d} else {hud.s_dry += d; hud.s_dry_last = d}
 +	if !hud.on || win == nil {return}
@@ -19332,13 +19441,26 @@ index 0000000..d37bd14
 +		acc := 0
 +		for c, i in hud.s_hist {
 +			acc += c
-+			if acc > want {return f64(i + 1) * HUD_BIN_MS}
++			if acc > want {
++				top: f64
++				if i < HUD_FINE {
++					top = f64(i + 1) * HUD_FINE_MS
++				} else {
++					top = f64(HUD_FINE) * HUD_FINE_MS + f64(i - HUD_FINE + 1) * HUD_COARSE_MS
++				}
++				if top > 1000 || (i == HUD_BINS - 1 && hud.s_worst > 1000) {return -1}
++				return top
++			}
 +		}
-+		return f64(HUD_BINS) * HUD_BIN_MS
++		top := f64(HUD_FINE) * HUD_FINE_MS + f64(HUD_COARSE) * HUD_COARSE_MS
++		if top > 1000 {return -1}
++		return top
 +	}
 +	f := f64(n)
-+	return fmt.tprintf("session: %d frames, %.1f FPS average, frame %.2f ms avg / %.1f ms 99th pct / %.0f ms worst, %d (%.1f%%) over 17.5 ms, %d over 25 ms, work %.2f ms, present %.2f ms, audio ran dry %d times",
-+		n, 1000 * f / max(hud.s_time, 1), hud.s_time / f, pct(0.99), hud.s_worst, hud.s_over, 100 * f64(hud.s_over) / f, hud.hitches, hud.s_work / f, hud.s_present / f, hud.s_dry)
++	p99 := pct(0.99)
++	p99_str := p99 < 0 ? ">1000" : fmt.tprintf("%.1f ms", p99)
++	return fmt.tprintf("session: %d frames, %.1f FPS average, frame %.2f ms avg / %s 99th pct / %.0f ms worst, %d (%.1f%%) over 17.5 ms, %d over 25 ms, work %.2f ms, present %.2f ms, audio ran dry %d times",
++		n, 1000 * f / max(hud.s_time, 1), hud.s_time / f, p99_str, hud.s_worst, hud.s_over, 100 * f64(hud.s_over) / f, hud.hitches, hud.s_work / f, hud.s_present / f, hud.s_dry)
 +}
 diff --git a/ps2/host/pace_other.odin b/ps2/host/pace_other.odin
 new file mode 100644
@@ -19418,7 +19540,7 @@ index 0000000..366faa2
 +	for time.tick_diff(time.tick_now(), last) > 0 {intrinsics.cpu_relax()}
 +}
 diff --git a/ps2/host/platform.odin b/ps2/host/platform.odin
-index 8d77fee..29b8616 100644
+index 8d77fee..07f3c93 100644
 --- a/ps2/host/platform.odin
 +++ b/ps2/host/platform.odin
 @@ -6,6 +6,7 @@ package ps2_host
@@ -20093,7 +20215,7 @@ index 8d77fee..29b8616 100644
 +	w, h = min(w, DISPLAY_W), min(h, DISPLAY_H)
 +	if w <= 0 || h <= 0 {return 0, 0}
 +	sc := native_scale
-+	cmd, scan := present.frame_begin(w * sc, h * sc)
++	cmd, scan := present.frame_begin(w * sc, h * sc, readout_due())
 +	native_frame(cmd, scan, w * sc, h * sc, u32(dispfb & 0x1ff) * 32)
 +	present.frame_end(show && !core.headless)
 +	return
@@ -26204,10 +26326,10 @@ index 51cc75d..3a264cb 100644
  		fmt.eprintfln("native: %s: %s", name, msg)
 diff --git a/ps2/present/present.odin b/ps2/present/present.odin
 new file mode 100644
-index 0000000..a1f071d
+index 0000000..b4c02f9
 --- /dev/null
 +++ b/ps2/present/present.odin
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,473 @@
 +#+build !wasi
 +// The host's picture output on Vulkan, shared by the renderers and knowing
 +// none of them: the instance, surface and device (core/vulkan.odin's), the
@@ -26378,6 +26500,17 @@ index 0000000..a1f071d
 +	image_barrier(cmd, dst, .TRANSFER_DST_OPTIMAL, .TRANSFER_DST_OPTIMAL)
 +}
 +
++// Scale an image into dst at ox, oy, dw x dh.
++image_blit :: proc(cmd: vk.CommandBuffer, src, dst: vk.Image, sw, sh: u32, ox, oy, dw, dh: i32) {
++	b := vk.ImageBlit {
++		srcSubresource = {aspectMask = {.COLOR}, layerCount = 1},
++		srcOffsets     = {{0, 0, 0}, {i32(sw), i32(sh), 1}},
++		dstSubresource = {aspectMask = {.COLOR}, layerCount = 1},
++		dstOffsets     = {{ox, oy, 0}, {ox + dw, oy + dh, 1}},
++	}
++	vk.CmdBlitImage(cmd, src, .TRANSFER_SRC_OPTIMAL, dst, .TRANSFER_DST_OPTIMAL, 1, &b, .LINEAR)
++}
++
 +// Copy picture src (RGBA8, sw x sh, rows packed) into stage, an image at
 +// least that large, and scale it from there into dst at ox, oy, dw x dh.
 +blit :: proc(cmd: vk.CommandBuffer, src: vk.Buffer, sw, sh: u32, stage, dst: vk.Image, ox, oy, dw, dh: i32) {
@@ -26388,13 +26521,7 @@ index 0000000..a1f071d
 +	}
 +	vk.CmdCopyBufferToImage(cmd, src, stage, .TRANSFER_DST_OPTIMAL, 1, &region)
 +	image_barrier(cmd, stage, .TRANSFER_DST_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
-+	b := vk.ImageBlit {
-+		srcSubresource = {aspectMask = {.COLOR}, layerCount = 1},
-+		srcOffsets     = {{0, 0, 0}, {i32(sw), i32(sh), 1}},
-+		dstSubresource = {aspectMask = {.COLOR}, layerCount = 1},
-+		dstOffsets     = {{ox, oy, 0}, {ox + dw, oy + dh, 1}},
-+	}
-+	vk.CmdBlitImage(cmd, stage, .TRANSFER_SRC_OPTIMAL, dst, .TRANSFER_DST_OPTIMAL, 1, &b, .LINEAR)
++	image_blit(cmd, stage, dst, sw, sh, ox, oy, dw, dh)
 +}
 +
 +// End writing swapchain image dst: ready to present.
@@ -26408,6 +26535,8 @@ index 0000000..a1f071d
 +	#partial switch from {
 +	case .UNDEFINED:
 +		src_stage, src_access = {.TOP_OF_PIPE}, {}
++	case .COLOR_ATTACHMENT_OPTIMAL:
++		src_stage, src_access = {.COLOR_ATTACHMENT_OUTPUT}, {.COLOR_ATTACHMENT_WRITE}
 +	case .TRANSFER_DST_OPTIMAL:
 +		src_stage, src_access = {.TRANSFER}, {.TRANSFER_WRITE}
 +	case .TRANSFER_SRC_OPTIMAL:
@@ -26416,6 +26545,8 @@ index 0000000..a1f071d
 +		src_stage, src_access = {.ALL_COMMANDS}, {.MEMORY_READ, .MEMORY_WRITE}
 +	}
 +	#partial switch to {
++	case .COLOR_ATTACHMENT_OPTIMAL:
++		dst_stage, dst_access = {.COLOR_ATTACHMENT_OUTPUT}, {.COLOR_ATTACHMENT_READ, .COLOR_ATTACHMENT_WRITE}
 +	case .TRANSFER_DST_OPTIMAL:
 +		dst_stage, dst_access = {.TRANSFER}, {.TRANSFER_WRITE}
 +	case .TRANSFER_SRC_OPTIMAL:
@@ -26445,12 +26576,20 @@ index 0000000..a1f071d
 +FRAMES :: 3
 +
 +@(private)
++Direct :: struct {
++	src:    vk.Image,
++	sw, sh: u32,
++}
++
++@(private)
 +Frame :: struct {
-+	cmd:     vk.CommandBuffer,
-+	fence:   vk.Fence,
-+	acquire: vk.Semaphore,
-+	scan:    core.Vk_Buf, // the frame's picture, RGBA8, w x h, rows packed
-+	w, h:    int,
++	cmd:          vk.CommandBuffer,
++	fence:        vk.Fence,
++	acquire:      vk.Semaphore,
++	scan:         core.Vk_Buf, // the frame's picture, RGBA8, w x h, rows packed
++	w, h:         int,
++	readback:     bool, // this frame's scan buffer is read by the host
++	direct:       Direct, // a native colour target to blit instead of scan
 +	fill_pending: bool, // scan not yet set to opaque black: scan_prepare or frame_end does it
 +}
 +
@@ -26502,7 +26641,8 @@ index 0000000..a1f071d
 +
 +// Begin the next frame, of a w x h picture: its command buffer, recording,
 +// and its scan buffer, opaque black when the commands so far have run.
-+frame_begin :: proc(w, h: int) -> (cmd: vk.CommandBuffer, scan: vk.Buffer) {
++// readback keeps the scan path even when a renderer offers a direct blit.
++frame_begin :: proc(w, h: int, readback: bool) -> (cmd: vk.CommandBuffer, scan: vk.Buffer) {
 +	assert(!fr.open, "present: frame_begin twice")
 +	assert(w > 0 && h > 0 && w <= fr.max_w && h <= fr.max_h, "present: picture larger than frames_init's")
 +	s := &fr.slots[fr.cur]
@@ -26510,9 +26650,23 @@ index 0000000..a1f071d
 +	core.vk_begin(s.cmd, s.fence)
 +	times.fence = ms_since(t0)
 +	s.w, s.h = w, h
++	s.readback = readback
++	s.direct = {}
 +	s.fill_pending = true
 +	fr.open = true
 +	return s.cmd, s.scan.buf
++}
++
++// Offer the open native frame's colour target (in COLOR_ATTACHMENT_OPTIMAL,
++// at least the open frame's size) for presentation straight to the swapchain.
++// False keeps the scan path (no open frame, no window, smaller than the
++// display, or the host will read this frame back).
++direct_blit :: proc(src: vk.Image, sw, sh: u32) -> bool {
++	if !fr.open || !window || src == 0 {return false}
++	s := &fr.slots[fr.cur]
++	if s.readback || int(sw) < s.w || int(sh) < s.h {return false}
++	s.direct = {src = src, sw = u32(s.w), sh = u32(s.h)}
++	return true
 +}
 +
 +// Opaque black into the open frame's scan buffer, once.
@@ -26578,8 +26732,10 @@ index 0000000..a1f071d
 +	assert(fr.open, "present: frame_end without frame_begin")
 +	fr.open = false
 +	s := &fr.slots[fr.cur]
-+	scan_fill(s)
-+	core.vk_barrier(s.cmd)
++	if s.direct.src == 0 {
++		scan_fill(s)
++		core.vk_barrier(s.cmd)
++	}
 +	img: u32
 +	acquired := false
 +	t0 := time.tick_now()
@@ -26589,7 +26745,13 @@ index 0000000..a1f071d
 +		dst := image(img)
 +		ox, oy, dw, dh := fit()
 +		image_begin_bars(s.cmd, dst, ox, oy, dw, dh)
-+		blit(s.cmd, s.scan.buf, u32(s.w), u32(s.h), fr.stage, dst, ox, oy, dw, dh)
++		if s.direct.src != 0 {
++			image_barrier(s.cmd, s.direct.src, .COLOR_ATTACHMENT_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
++			image_blit(s.cmd, s.direct.src, dst, s.direct.sw, s.direct.sh, ox, oy, dw, dh)
++			image_barrier(s.cmd, s.direct.src, .TRANSFER_SRC_OPTIMAL, .COLOR_ATTACHMENT_OPTIMAL)
++		} else {
++			blit(s.cmd, s.scan.buf, u32(s.w), u32(s.h), fr.stage, dst, ox, oy, dw, dh)
++		}
 +		image_end(s.cmd, dst)
 +	}
 +	if frame_end_hook != nil {frame_end_hook(s.cmd)}
@@ -26614,19 +26776,39 @@ index 0000000..a1f071d
 +		fr.read_cmd, fr.read_fence = core.vk_cmd_create()
 +	}
 +	core.vk_begin(fr.read_cmd, fr.read_fence)
-+	core.vk_barrier(fr.read_cmd)
-+	r := vk.BufferCopy{0, 0, vk.DeviceSize(s.w * s.h * 4)}
-+	vk.CmdCopyBuffer(fr.read_cmd, s.scan.buf, fr.read.buf, 1, &r)
++	if s.direct.src != 0 {
++		image_barrier(fr.read_cmd, s.direct.src, .COLOR_ATTACHMENT_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
++		image_barrier(fr.read_cmd, fr.stage, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
++		b := vk.ImageBlit {
++			srcSubresource = {aspectMask = {.COLOR}, layerCount = 1},
++			srcOffsets     = {{0, 0, 0}, {i32(s.direct.sw), i32(s.direct.sh), 1}},
++			dstSubresource = {aspectMask = {.COLOR}, layerCount = 1},
++			dstOffsets     = {{0, 0, 0}, {i32(s.direct.sw), i32(s.direct.sh), 1}},
++		}
++		vk.CmdBlitImage(fr.read_cmd, s.direct.src, .TRANSFER_SRC_OPTIMAL, fr.stage, .TRANSFER_DST_OPTIMAL, 1, &b, .NEAREST)
++		image_barrier(fr.read_cmd, s.direct.src, .TRANSFER_SRC_OPTIMAL, .COLOR_ATTACHMENT_OPTIMAL)
++		image_barrier(fr.read_cmd, fr.stage, .TRANSFER_DST_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
++		rg := vk.BufferImageCopy {
++			bufferRowLength  = u32(s.w),
++			imageSubresource = {aspectMask = {.COLOR}, layerCount = 1},
++			imageExtent      = {s.direct.sw, s.direct.sh, 1},
++		}
++		vk.CmdCopyImageToBuffer(fr.read_cmd, fr.stage, .TRANSFER_SRC_OPTIMAL, fr.read.buf, 1, &rg)
++	} else {
++		core.vk_barrier(fr.read_cmd)
++		r := vk.BufferCopy{0, 0, vk.DeviceSize(s.w * s.h * 4)}
++		vk.CmdCopyBuffer(fr.read_cmd, s.scan.buf, fr.read.buf, 1, &r)
++	}
 +	core.vk_submit(fr.read_cmd, fr.read_fence, 0, 0)
 +	vk.WaitForFences(core.vkc.device, 1, &fr.read_fence, true, max(u64))
 +	return ([^]u32)(fr.read.ptr)[:s.w * s.h], s.w, s.h
 +}
 diff --git a/ps2/present/present_wasi.odin b/ps2/present/present_wasi.odin
 new file mode 100644
-index 0000000..aecb683
+index 0000000..6498f82
 --- /dev/null
 +++ b/ps2/present/present_wasi.odin
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,29 @@
 +#+build wasi
 +// No Vulkan on wasm (present.odin needs it): HW is false, so the host
 +// (ps2/host/platform.odin) never opens this and nothing here is reached.
@@ -26647,7 +26829,11 @@ index 0000000..aecb683
 +
 +frames_init :: proc(w, h: int) {}
 +
-+frame_begin :: proc(w, h: int) -> (cmd: vk.CommandBuffer, scan: vk.Buffer) {return}
++frame_begin :: proc(w, h: int, readback: bool) -> (cmd: vk.CommandBuffer, scan: vk.Buffer) {return}
++
++direct_blit :: proc(src: vk.Image, sw, sh: u32) -> bool {return false}
++
++scan_prepare :: proc(covers: bool) {}
 +
 +frame_end :: proc(show: bool) {}
 +

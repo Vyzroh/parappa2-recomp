@@ -78,11 +78,15 @@ CPU_NAMES := [Cpu_Phase]string {
 	.Other   = "other",
 }
 
-// Histogram bins: 0.05 ms up to 20 ms, then 0.5 ms up to 100 ms.
+// Histogram bins: 0.05 ms up to 20 ms, then 0.5 ms up to 100 ms, then 5 ms up to 1000 ms.
 @(private = "file")
 STAT_FINE :: 400
 @(private = "file")
-STAT_BINS :: STAT_FINE + 160
+STAT_MID :: 160
+@(private = "file")
+STAT_COARSE :: 180
+@(private = "file")
+STAT_BINS :: STAT_FINE + STAT_MID + STAT_COARSE
 
 @(private = "file")
 Stat :: struct {
@@ -98,7 +102,14 @@ stat_add :: proc(s: ^Stat, ms: f64) {
 	s.n += 1
 	s.sum += ms
 	s.max = max(s.max, ms)
-	b := ms < 20 ? int(ms / 0.05) : STAT_FINE + int((ms - 20) / 0.5)
+	b: int
+	if ms < 20 {
+		b = int(ms / 0.05)
+	} else if ms < 100 {
+		b = STAT_FINE + int((ms - 20) / 0.5)
+	} else {
+		b = STAT_FINE + STAT_MID + int((ms - 100) / 5)
+	}
 	s.hist[clamp(b, 0, STAT_BINS - 1)] += 1
 }
 
@@ -106,6 +117,7 @@ stat_add :: proc(s: ^Stat, ms: f64) {
 stat_avg :: proc(s: ^Stat) -> f64 {return s.n > 0 ? s.sum / f64(s.n) : 0}
 
 // The q quantile, as the top of its bin (never above the worst seen).
+// Returns a negative value when the percentile exceeds 1000 ms.
 @(private = "file")
 stat_pct :: proc(s: ^Stat, q: f64) -> f64 {
 	if s.n == 0 {return 0}
@@ -114,10 +126,19 @@ stat_pct :: proc(s: ^Stat, q: f64) -> f64 {
 	for c, i in s.hist {
 		acc += c
 		if acc > want {
-			top := i < STAT_FINE ? f64(i + 1) * 0.05 : 20 + f64(i - STAT_FINE + 1) * 0.5
+			top: f64
+			if i < STAT_FINE {
+				top = f64(i + 1) * 0.05
+			} else if i < STAT_FINE + STAT_MID {
+				top = 20 + f64(i - STAT_FINE + 1) * 0.5
+			} else {
+				top = 100 + f64(i - STAT_FINE - STAT_MID + 1) * 5
+			}
+			if top > 1000 || (i == STAT_BINS - 1 && s.max > 1000) {return -1}
 			return min(top, s.max)
 		}
 	}
+	if s.max > 1000 {return -1}
 	return s.max
 }
 
@@ -319,6 +340,12 @@ cpu_vblank :: proc() {
 	}
 }
 
+@(private = "file")
+pct_str :: proc(b: ^strings.Builder, s: ^Stat, q: f64) {
+	v := stat_pct(s, q)
+	if v < 0 {fmt.sbprintf(b, ">1000")} else {fmt.sbprintf(b, "%.2f", v)}
+}
+
 // The "gpu:" and "cpu:" lines of the last 60 s (session = false; the window
 // then starts again) or of the session.
 @(private)
@@ -332,17 +359,20 @@ gt_lines :: proc(what: string, session: bool) {
 		fmt.sbprintf(&b, "cpu: %s, %d frames (avg/p99 ms):", what, n)
 		for p in Cpu_Phase {
 			st := &s.cpu[p]
-			fmt.sbprintf(&b, " %s %.2f/%.2f", CPU_NAMES[p], stat_avg(st), stat_pct(st, 0.99))
+			fmt.sbprintf(&b, " %s %.2f/", CPU_NAMES[p], stat_avg(st))
+			pct_str(&b, st, 0.99)
 		}
 		fmt.sbprintf(&b, "; worst frame %.1f ms, %.1f FPS", s.cpu[.Frame].max, f64(n) / max(secs, 0.001))
 		fmt.eprintln(strings.to_string(b))
 	}
 	if gn := s.gpu_total.n; gn > 0 {
 		strings.builder_reset(&b)
-		fmt.sbprintf(&b, "gpu: %s, %d frames (avg/p99 ms): total %.2f/%.2f", what, gn, stat_avg(&s.gpu_total), stat_pct(&s.gpu_total, 0.99))
+		fmt.sbprintf(&b, "gpu: %s, %d frames (avg/p99 ms): total %.2f/", what, gn, stat_avg(&s.gpu_total))
+		pct_str(&b, &s.gpu_total, 0.99)
 		for k in Gpu_Bucket {
 			st := &s.gpu[k]
-			fmt.sbprintf(&b, " %s %.2f/%.2f", GPU_NAMES[k], stat_avg(st), stat_pct(st, 0.99))
+			fmt.sbprintf(&b, " %s %.2f/", GPU_NAMES[k], stat_avg(st))
+			pct_str(&b, st, 0.99)
 		}
 		fmt.sbprintf(&b, "; worst %.1f ms, %d late, %d over mark limit", s.gpu_total.max, s.gpu_late, s.gpu_over)
 		fmt.eprintln(strings.to_string(b))

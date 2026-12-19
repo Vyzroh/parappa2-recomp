@@ -14,11 +14,17 @@ layout(buffer_reference, scalar) readonly buffer MeshMip {
 
 layout(location = 0) noperspective in vec4 col;
 layout(location = 1) in vec3 stq;
-layout(location = 2) in float zdep;
-layout(location = 3) flat in uint zclamp;
-layout(location = 4) noperspective in vec3 bary;
-layout(location = 5) flat in uint tri_id;
-layout(location = 6) flat in uint rec_off; // this draw's MeshUBO in the frame's records (mesh3d.vert)
+layout(location = 2) in vec3 a_clip;
+layout(location = 3) flat in uvec4 meta; // x=zclamp, y=tri_id, z=rec_off, w=cut_n
+layout(location = 4) flat in vec4 cut_b01;
+layout(location = 5) flat in vec4 cut_b23;
+layout(location = 6) flat in vec4 cut_b45;
+layout(location = 7) flat in vec4 cut_b67;
+layout(location = 8) flat in vec4 cut_b8w; // xy=B[8], zw=w3.xy
+layout(location = 9) flat in uvec4 cut_c03;
+layout(location = 10) flat in uvec4 cut_c47;
+layout(location = 11) flat in uvec2 cut_c8w; // x=C[8], y=floatBitsToUint(w3.z)
+layout(location = 12) noperspective in vec3 bary;
 layout(location = 0) out vec4 outc;
 
 struct MeshVert {
@@ -48,7 +54,7 @@ layout(buffer_reference, scalar) readonly buffer MeshUBO {
 	uint        first;
 };
 
-uint64_t rec_addr() { return uint64_t(pc.verts) + uint64_t(rec_off); }
+uint64_t rec_addr() { return uint64_t(pc.verts) + uint64_t(meta.z); }
 
 // The draw's texture and test state, from its record (main).
 Texels m_tex;
@@ -56,69 +62,53 @@ ivec2 m_tsize;
 uint m_flags, m_wrap, m_atest;
 ivec4 m_region;
 
-// Program 0x6d8's clipper (VU1 0x23a0, 0x1f18): the triangle's corners are cut in
-// clip space against the screen box, planes +z, +x, +y, -y, -x, -z in turn, keeping
-// the polygon's order; a new corner takes its colour along the clip-space edge
-// (ftoi0 at the output, 0x26e8) and the GS fills the polygon as a fan from its first
-// corner, colours linear on the screen. bary is the pixel's screen-linear weights of
-// the triangle's corners; a corner a (weights of the three corners in clip space) is
-// a * w / dot(a, w) on the screen.
+vec4 unpack_c(uint p) {
+	return vec4(uvec4(p, p >> 8, p >> 16, p >> 24) & 0xffu);
+}
+
+void fan_try(vec2 f, vec2 b0, vec2 bk, vec2 bk1, uint c0, uint ck, uint ck1, inout float best, inout vec4 res) {
+	vec2 e1 = bk - b0, e2 = bk1 - b0, d = f - b0;
+	float det = e1.x * e2.y - e1.y * e2.x;
+	if (abs(det) < 1e-12) return;
+	float l1 = (d.x * e2.y - d.y * e2.x) / det, l2 = (e1.x * d.y - e1.y * d.x) / det;
+	float l0 = 1.0 - l1 - l2;
+	float mn = min(l0, min(l1, l2));
+	if (mn > best) {
+		best = mn;
+		res = unpack_c(c0) * l0 + unpack_c(ck) * l1 + unpack_c(ck1) * l2;
+	}
+}
+
+void fan_search(vec2 f, uint n, out float best, out vec4 res) {
+	best = -1e30;
+	res = col;
+	vec2 b0 = cut_b01.xy;
+	uint c0 = cut_c03.x;
+	fan_try(f, b0, cut_b01.zw, cut_b23.xy, c0, cut_c03.y, cut_c03.z, best, res);
+	if (n >= 4u) fan_try(f, b0, cut_b23.xy, cut_b23.zw, c0, cut_c03.z, cut_c03.w, best, res);
+	if (n >= 5u) fan_try(f, b0, cut_b23.zw, cut_b45.xy, c0, cut_c03.w, cut_c47.x, best, res);
+	if (n >= 6u) fan_try(f, b0, cut_b45.xy, cut_b45.zw, c0, cut_c47.x, cut_c47.y, best, res);
+	if (n >= 7u) fan_try(f, b0, cut_b45.zw, cut_b67.xy, c0, cut_c47.y, cut_c47.z, best, res);
+	if (n >= 8u) fan_try(f, b0, cut_b67.xy, cut_b67.zw, c0, cut_c47.z, cut_c47.w, best, res);
+	if (n >= 9u) fan_try(f, b0, cut_b67.zw, cut_b8w.xy, c0, cut_c47.w, cut_c8w.x, best, res);
+}
+
+// Program 0x6d8's clipped polygon colour (mesh3d.vert computes the cut polygon once
+// per triangle on the provoking vertex): look up this pixel in the fan from B[0].
+// Try hardware noperspective bary first (exact match on NVIDIA); if it misses the
+// clipped polygon (AMD's clipper corrupts noperspective attributes when a vertex has
+// w <= 0), retry with screen-linear weights derived from smooth a_clip * w3.
 vec4 cut_colour() {
-	MeshUBO u = MeshUBO(rec_addr());
-	vec4 Q[9], C[9];
-	vec3 A[9];
-	vec3 w3;
-	for (uint k = 0u; k < 3u; k++) {
-		MeshVert mv = u.verts.v[u.indices.i[tri_id * 3u + k]];
-		Q[k] = u.clip * mv.pos;
-		w3[k] = (u.mvp * mv.pos).w;
-		vec4 c = min(mv.rgba, 255.0);
-		c.rgb *= u.params.y;
-		C[k] = clamp(c, 0.0, 255.0);
-		A[k] = vec3(equal(uvec3(k), uvec3(0u, 1u, 2u)));
-	}
-	int n = 3;
-	for (int p = 0; p < 6; p++) {
-		vec4 Q2[9], C2[9];
-		vec3 A2[9];
-		int m = 0;
-		for (int i = 0; i < n && m < 8; i++) {
-			int j = i + 1 == n ? 0 : i + 1;
-			vec4 qi = Q[i], qj = Q[j];
-			float di, dj;
-			if (p == 0)      { di = qi.w - qi.z; dj = qj.w - qj.z; }
-			else if (p == 1) { di = qi.w - qi.x; dj = qj.w - qj.x; }
-			else if (p == 2) { di = qi.w - qi.y; dj = qj.w - qj.y; }
-			else if (p == 3) { di = qi.w + qi.y; dj = qj.w + qj.y; }
-			else if (p == 4) { di = qi.w + qi.x; dj = qj.w + qj.x; }
-			else             { di = qi.w + qi.z; dj = qj.w + qj.z; }
-			if (di >= 0.0) { Q2[m] = qi; C2[m] = C[i]; A2[m] = A[i]; m++; }
-			if ((di >= 0.0) != (dj >= 0.0)) {
-				float t = di / (di - dj);
-				Q2[m] = mix(qi, qj, t); C2[m] = mix(C[i], C[j], t); A2[m] = mix(A[i], A[j], t); m++;
-			}
-		}
-		n = m;
-		for (int i = 0; i < n; i++) { Q[i] = Q2[i]; C[i] = C2[i]; A[i] = A2[i]; }
-		if (n < 3) return col;
-	}
-	vec2 B[9];
-	for (int i = 0; i < n; i++) {
-		vec3 b = A[i] * w3;
-		B[i] = b.xy / (b.x + b.y + b.z);
-		C[i] = floor(C[i]);
-	}
+	uint n = meta.w;
+	if (n < 3u) return col;
 	vec2 f = bary.xy / (bary.x + bary.y + bary.z);
-	float best = -1e30;
-	vec4 res = col;
-	for (int k = 1; k + 1 < n; k++) {
-		vec2 e1 = B[k] - B[0], e2 = B[k + 1] - B[0], d = f - B[0];
-		float det = e1.x * e2.y - e1.y * e2.x;
-		if (abs(det) < 1e-12) continue;
-		float l1 = (d.x * e2.y - d.y * e2.x) / det, l2 = (e1.x * d.y - e1.y * d.x) / det;
-		float l0 = 1.0 - l1 - l2;
-		float mn = min(l0, min(l1, l2));
-		if (mn > best) { best = mn; res = C[0] * l0 + C[k] * l1 + C[k + 1] * l2; }
+	float best;
+	vec4 res;
+	fan_search(f, n, best, res);
+	if (best < -0.01 || isnan(best)) {
+		vec3 w3 = vec3(cut_b8w.zw, uintBitsToFloat(cut_c8w.y));
+		vec3 bw = a_clip * w3;
+		fan_search(bw.xy / (bw.x + bw.y + bw.z), n, best, res);
 	}
 	if (best < -0.01) return col;
 	return clamp(floor(res), 0.0, 255.0);
@@ -137,8 +127,8 @@ float plane_depth() {
 	mat3 m;
 	vec3 z;
 	for (int k = 0; k < 3; k++) {
-		vec4 h = u.mvp * u.verts.v[u.indices.i[tri_id * 3u + uint(k)]].pos;
-		if (h.w > 0.0 && (zclamp & 2u) == 0u) h.xy = floor(h.xy / h.w * 16.0) / 16.0 * h.w;
+		vec4 h = u.mvp * u.verts.v[u.indices.i[meta.y * 3u + uint(k)]].pos;
+		if (h.w > 0.0 && (meta.x & 2u) == 0u) h.xy = floor(h.xy / h.w * 16.0) / 16.0 * h.w;
 		m[k] = vec3(h.x - g.x * h.w, h.y - g.y * h.w, h.w);
 		z[k] = h.z;
 	}
@@ -215,11 +205,11 @@ void main() {
 	// no use for the depth (core.odin's draw_mesh3d): without the export the GPU
 	// may test depth before this shader runs (AMD's early-Z and Hi-Z).
 #ifndef Z_FIXED
-	gl_FragDepth = (zclamp & 1u) != 0u ? plane_depth() : gl_FragCoord.z;
+	gl_FragDepth = (meta.x & 1u) != 0u ? plane_depth() : gl_FragCoord.z;
 #endif
 	// The GS truncates its Gouraud colour per pixel; a triangle VU1 cut (mesh3d.vert)
 	// takes the clipped polygon's.
-	vec4 vc0 = (zclamp & 2u) != 0u ? cut_colour() : floor(col);
+	vec4 vc0 = (meta.x & 2u) != 0u ? cut_colour() : floor(col);
 	vec4 c = vc0;
 	if ((m_flags & 1u) != 0u) {
 		vec4 t;

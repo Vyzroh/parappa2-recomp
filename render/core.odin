@@ -651,9 +651,12 @@ frame_hook :: proc(cmd: vk.CommandBuffer, scan: vk.Buffer, w, h: int, fbp_blocks
 	t := &g.targets[shown_id]
 	g.shown = known && t.color != 0 && !t.fresh && g.native_fbp[shown_id]
 	if !g.shown {return false}
+	sw, sh := i32(FRAME_W * g.scale), i32(FRAME_H * g.scale)
+	if r.mode == .Native && !shot_due_now() && present.direct_blit(t.color, u32(sw), u32(sh)) {
+		return true
+	}
 	img_barrier(cmd, t.color, {.COLOR}, .COLOR_ATTACHMENT_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
 	img_barrier(cmd, g.out, {.COLOR}, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
-	sw, sh := i32(FRAME_W * g.scale), i32(FRAME_H * g.scale)
 	blit := vk.ImageBlit {
 		srcSubresource = {aspectMask = {.COLOR}, layerCount = 1},
 		srcOffsets     = {{0, 0, 0}, {sw, sh, 1}},

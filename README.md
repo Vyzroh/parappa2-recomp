@@ -91,12 +91,13 @@ Override defaults in `settings.tsv` or via environment variables:
 | `PS_BANDS` | *(auto)* | Software GS worker threads (default: one per CPU core, up to four) |
 | `PS_OVERLAP` | `1` | Set `0` to turn off the exact primitive-overlap test on GPUs without pixel interlock (diagnostic) |
 | `PS_DISC` | *(auto)* | Explicit path to your PS2 ISO dump |
-| `PS_AUDIO_LATENCY` | `40` | Sound queued ahead of the speakers, in ms (`20`–`250`). Lower is snappier; raise it if you hear crackles |
+| `PS_AUDIO_LATENCY` | `40` | Sound queued ahead of the speakers, in ms (`20`–`250`). Lower is snappier; raise it if you hear crackles. Unset, it rises by itself if the sound keeps running out |
 | `PS_AUDIO_OFFSET` | `0` | Extra tap-timing calibration in ms (`-100`–`200`): raise it if you have to tap early (e.g. Bluetooth audio), lower it if late |
 | `PS_FPS` | `0` | Set `1` to start with the frame-rate readout on (`F3` toggles it) |
 | `PS_VK_HOSTMEM` | `0` | Set `1` to keep the renderer's buffers in system memory instead of GPU memory the CPU can write; `hot` tests the small-heap mode (diagnostic) |
 | `PS_VK_STAGING` | `1` | Set `0` to stop copying textures and meshes into GPU-only memory (diagnostic) |
 | `PS_GPU_TIMING` | `1` | Set `0` to turn off the per-pass GPU timestamps logged to `runner.log` (diagnostic) |
+| `PS_VK_DEVICE` | unset | GPU to use, by number or part of its name (`runner.log` lists them), e.g. `radeon`; unset picks the discrete GPU |
 
 Memory card saves are stored locally in `.local/cards/`.
 

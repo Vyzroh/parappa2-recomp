@@ -37,11 +37,17 @@ bool clip_out(MeshUBO u, uint vi) {
 
 layout(location = 0) noperspective out vec4 col;
 layout(location = 1) out vec3 stq;
-layout(location = 2) out float zdep;
-layout(location = 3) flat out uint zclamp;
-layout(location = 4) noperspective out vec3 bary; // the corner's screen-linear weight (mesh3d.frag's cut_colour)
-layout(location = 5) flat out uint tri_id;
-layout(location = 6) flat out uint rec_off;
+layout(location = 2) out vec3 a_clip; // perspective-correct clip-space corner weights (mesh3d.frag's cut_colour)
+layout(location = 3) flat out uvec4 meta; // x=zclamp, y=tri_id, z=rec_off, w=cut_n
+layout(location = 4) flat out vec4 cut_b01;
+layout(location = 5) flat out vec4 cut_b23;
+layout(location = 6) flat out vec4 cut_b45;
+layout(location = 7) flat out vec4 cut_b67;
+layout(location = 8) flat out vec4 cut_b8w; // xy=B[8], zw=w3.xy
+layout(location = 9) flat out uvec4 cut_c03;
+layout(location = 10) flat out uvec4 cut_c47;
+layout(location = 11) flat out uvec2 cut_c8w; // x=C[8], y=floatBitsToUint(w3.z)
+layout(location = 12) noperspective out vec3 bary;
 
 // The GS draws a line as a quad one pixel wide across its minor axis: triangles a, b, b2
 // and a, b2, a2, where a2 and b2 are a and b one pixel down (x-major) or right (y-major).
@@ -49,11 +55,21 @@ layout(location = 6) flat out uint rec_off;
 const uint LINE_END[6] = uint[6](0u, 1u, 1u, 0u, 1u, 0u);
 const float LINE_OFF[6] = float[6](0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
 
+vec2 cut_b_of(vec3 a, vec3 w3) {
+	vec3 b = a * w3;
+	return b.xy / (b.x + b.y + b.z);
+}
+
+uint cut_c_of(vec4 c) {
+	uvec4 uc = uvec4(clamp(floor(c), 0.0, 255.0));
+	return uc.r | (uc.g << 8) | (uc.b << 16) | (uc.a << 24);
+}
+
 // One vkCmdDraw draws a run of adjacent draws (core.odin's record): pc.verts is
 // the frame's per-draw records (MeshUBO), pc.tex a table of each triangle's
 // record (a byte offset), and vx the vertex's index within its own draw.
 void main() {
-	rec_off = pc.tex.t[uint(gl_VertexIndex) / 3u];
+	uint rec_off = pc.tex.t[uint(gl_VertexIndex) / 3u];
 	MeshUBO u = MeshUBO(uint64_t(pc.verts) + uint64_t(rec_off));
 	uint vx = uint(gl_VertexIndex) - u.first;
 	bool line_quad = u.uv_scroll.w > 2.5 && u.uv_scroll.w < 3.5;
@@ -75,10 +91,19 @@ void main() {
 	}
 	MeshVert mv = u.verts.v[vi];
 	vec4 scr = u.mvp * mv.pos;
-	zdep = 0.0;
-	zclamp = 0u;
-	bary = vec3(equal(uvec3(vx % 3u), uvec3(0u, 1u, 2u)));
-	tri_id = vx / 3u;
+	uint zclamp = 0u;
+	uint cut_n = 0u;
+	a_clip = vec3(equal(uvec3(vx % 3u), uvec3(0u, 1u, 2u)));
+	bary = a_clip;
+	uint tri_id = vx / 3u;
+	cut_b01 = vec4(0.0);
+	cut_b23 = vec4(0.0);
+	cut_b45 = vec4(0.0);
+	cut_b67 = vec4(0.0);
+	cut_b8w = vec4(0.0);
+	cut_c03 = uvec4(0u);
+	cut_c47 = uvec4(0u);
+	cut_c8w = uvec2(0u);
 
 	if (u.uv_scroll.w > 0.5 && u.uv_scroll.w < 1.5) {
 		// SCREEN: no perspective divide
@@ -118,11 +143,67 @@ void main() {
 			}
 		}
 		if (zclamp != 0u) {
-			zdep = gl_Position.z;
 			gl_Position.z = 0.5 * w;
 		}
 		if (dropped) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-		if (cut) zclamp |= 2u;
+		if (cut) {
+			zclamp |= 2u;
+			// Program 0x6d8's clipper (VU1 0x23a0, 0x1f18): compute the clipped polygon
+			// once per triangle on the provoking vertex (vx % 3 == 0) and pass the
+			// screen-space fan corners and truncated colours flat to mesh3d.frag.
+			if (vx % 3u == 0u) {
+				vec4 Q[9], C[9];
+				vec3 A[9];
+				vec3 w3;
+				uint tri = vx / 3u * 3u;
+				for (uint k = 0u; k < 3u; k++) {
+					MeshVert mvk = u.verts.v[u.indices.i[tri + k]];
+					Q[k] = u.clip * mvk.pos;
+					w3[k] = (u.mvp * mvk.pos).w;
+					vec4 ck = min(mvk.rgba, 255.0);
+					ck.rgb *= u.params.y;
+					C[k] = clamp(ck, 0.0, 255.0);
+					A[k] = vec3(equal(uvec3(k), uvec3(0u, 1u, 2u)));
+				}
+				int n = 3;
+				for (int p = 0; p < 6; p++) {
+					vec4 Q2[9], C2[9];
+					vec3 A2[9];
+					int m = 0;
+					for (int i = 0; i < n && m < 8; i++) {
+						int j = i + 1 == n ? 0 : i + 1;
+						vec4 qi = Q[i], qj = Q[j];
+						float di, dj;
+						if (p == 0)      { di = qi.w - qi.z; dj = qj.w - qj.z; }
+						else if (p == 1) { di = qi.w - qi.x; dj = qj.w - qj.x; }
+						else if (p == 2) { di = qi.w - qi.y; dj = qj.w - qj.y; }
+						else if (p == 3) { di = qi.w + qi.y; dj = qj.w + qj.y; }
+						else if (p == 4) { di = qi.w + qi.x; dj = qj.w + qj.x; }
+						else             { di = qi.w + qi.z; dj = qj.w + qj.z; }
+						if (di >= 0.0) { Q2[m] = qi; C2[m] = C[i]; A2[m] = A[i]; m++; }
+						if ((di >= 0.0) != (dj >= 0.0)) {
+							float t = di / (di - dj);
+							Q2[m] = mix(qi, qj, t); C2[m] = mix(C[i], C[j], t); A2[m] = mix(A[i], A[j], t); m++;
+						}
+					}
+					n = m;
+					for (int i = 0; i < n; i++) { Q[i] = Q2[i]; C[i] = C2[i]; A[i] = A2[i]; }
+					if (n < 3) break;
+				}
+				if (n >= 3) {
+					cut_n = uint(n);
+					cut_b01 = vec4(cut_b_of(A[0], w3), cut_b_of(A[1], w3));
+					cut_b23 = vec4(cut_b_of(A[2], w3), n > 3 ? cut_b_of(A[3], w3) : vec2(0.0));
+					cut_b45 = vec4(n > 4 ? cut_b_of(A[4], w3) : vec2(0.0), n > 5 ? cut_b_of(A[5], w3) : vec2(0.0));
+					cut_b67 = vec4(n > 6 ? cut_b_of(A[6], w3) : vec2(0.0), n > 7 ? cut_b_of(A[7], w3) : vec2(0.0));
+					cut_b8w = vec4(n > 8 ? cut_b_of(A[8], w3) : vec2(0.0), w3.x, w3.y);
+					cut_c03 = uvec4(cut_c_of(C[0]), cut_c_of(C[1]), cut_c_of(C[2]), n > 3 ? cut_c_of(C[3]) : 0u);
+					cut_c47 = uvec4(n > 4 ? cut_c_of(C[4]) : 0u, n > 5 ? cut_c_of(C[5]) : 0u,
+					                n > 6 ? cut_c_of(C[6]) : 0u, n > 7 ? cut_c_of(C[7]) : 0u);
+					cut_c8w = uvec2(n > 8 ? cut_c_of(C[8]) : 0u, floatBitsToUint(w3.z));
+				}
+			}
+		}
 		if (is_refmap) {
 			// REFMAP (VU1 0xd88): reflect V = mat1*pos - eye across N = mat3(mat1)*normal
 			vec3 P = (u.mat1 * mv.pos).xyz;
@@ -138,6 +219,7 @@ void main() {
 		}
 	}
 
+	meta = uvec4(zclamp, tri_id, rec_off, cut_n);
 	vec4 c = min(mv.rgba, 255.0);
 	if (u.uv_scroll.w > 1.5 && u.uv_scroll.w < 2.5) {
 		c.a *= (vi & 1u) == 0u ? u.params.z : u.pad.x; // even vertices 0x2c.z*y, odd 0x2c.w*y
